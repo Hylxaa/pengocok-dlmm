@@ -1,5 +1,6 @@
-// PnL close card — background win.png (profit) / lose.png (loss) milik user,
-// panel data digambar di atasnya. Pola renderer diangkat dari card-renderer.js repo agent.
+// PnL result card (1200x675) modelled on the "Pure DLMM Bot" card:
+// left: brand, pair, big PnL, stats grid; right: exit badge + price chart with entry/exit.
+// Background: user image from Settings (STORE_DIR/card-bg.*), else win.png/lose.png.
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,12 +16,47 @@ function ensureFonts() {
   try { if (fs.existsSync(p)) GlobalFonts.registerFromPath(p, "Oxanium"); } catch {}
   _fontReady = true;
 }
-const FONT = "Oxanium, 'Segoe UI', sans-serif";
+const FONT = "Oxanium, 'DejaVu Sans', sans-serif";
 
 const W = 1200, H = 675;
-const GREEN = "#20C997";
-const RED = "#FF4D6D";
+const GREEN = "#4FE3B0";
+const RED = "#FF7A7A";
+const MUTED = "rgba(255,255,255,0.62)";
+const LABEL = "rgba(255,255,255,0.78)";
 
+// ─── Background setting (separate image for win and lose cards) ─
+const bgDir = () => process.env.STORE_DIR || ROOT;
+const BG_FILE = { win: "card-bg-win.img", lose: "card-bg-lose.img" };
+const LEGACY_BG = "card-bg.img"; // single background from the first version = win
+
+const kindOf = (kind) => (kind === "lose" ? "lose" : "win");
+
+export function customBackgroundPath(kind = "win") {
+  const p = path.join(bgDir(), BG_FILE[kindOf(kind)]);
+  if (fs.existsSync(p)) return p;
+  const legacy = path.join(bgDir(), LEGACY_BG);
+  return kindOf(kind) === "win" && fs.existsSync(legacy) ? legacy : null;
+}
+
+/** Validate (must decode as an image) and store a custom background for `kind`. */
+export async function saveCustomBackground(buffer, kind = "win") {
+  const img = await loadImage(buffer); // throws on non-images
+  if (img.width < 300 || img.height < 170) throw new Error("Gambar terlalu kecil (min 300x170)");
+  const p = path.join(bgDir(), BG_FILE[kindOf(kind)]);
+  fs.writeFileSync(`${p}.tmp`, buffer, { mode: 0o600 });
+  fs.renameSync(`${p}.tmp`, p);
+  return { width: img.width, height: img.height };
+}
+
+export function resetCustomBackground(kind = "win") {
+  const files = [BG_FILE[kindOf(kind)], ...(kindOf(kind) === "win" ? [LEGACY_BG] : [])];
+  for (const f of files) {
+    const p = path.join(bgDir(), f);
+    if (fs.existsSync(p)) fs.unlinkSync(p);
+  }
+}
+
+// ─── Drawing helpers ────────────────────────────────────────────
 function roundRect(ctx, x, y, w, h, r) {
   const rr = Math.min(r, w / 2, h / 2);
   ctx.beginPath();
@@ -32,85 +68,270 @@ function roundRect(ctx, x, y, w, h, r) {
   ctx.closePath();
 }
 
-// cover-fit: isi penuh canvas tanpa distorsi (crop sisi berlebih)
 function drawCover(ctx, img) {
   const scale = Math.max(W / img.width, H / img.height);
   const dw = img.width * scale, dh = img.height * scale;
   ctx.drawImage(img, (W - dw) / 2, (H - dh) / 2, dw, dh);
 }
 
+function pill(ctx, text, x, y, { color = "#fff", border = "rgba(255,255,255,0.8)", fill = "rgba(0,0,0,0.25)", size = 18, alignRight = false } = {}) {
+  ctx.font = `700 ${size}px ${FONT}`;
+  const tw = ctx.measureText(text).width;
+  const w = tw + size * 1.6, h = size * 1.9;
+  const x0 = alignRight ? x - w : x;
+  roundRect(ctx, x0, y, w, h, h / 2);
+  ctx.fillStyle = fill;
+  ctx.fill();
+  ctx.strokeStyle = border;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+  ctx.fillStyle = color;
+  ctx.textBaseline = "middle";
+  ctx.fillText(text, x0 + size * 0.8, y + h / 2 + 1);
+  ctx.textBaseline = "alphabetic";
+  return { x: x0, w, h };
+}
+
+/** 0.0000532 → "0.0(4)53" like the reference card; normal numbers keep 4 significant digits. */
+export function fmtPrice(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n <= 0) return "—";
+  if (n >= 0.001) return Number(n.toPrecision(4)).toString();
+  const s = n.toExponential(1); // e.g. 5.3e-5
+  const [m, e] = s.split("e-");
+  const zeros = Number(e) - 1;
+  return `0.0(${zeros})${m.replace(".", "")}`;
+}
+
+const money = (v) => `${Number(v) < 0 ? "-" : ""}$${Math.abs(Number(v) || 0).toFixed(2)}`;
+
+function drawChart(ctx, x, y, w, h, { candles, entryTime, exitTime, entryPrice, exitPrice, inRange, rangeLow, rangeHigh }) {
+  roundRect(ctx, x, y, w, h, 22);
+  ctx.fillStyle = "rgba(12,16,26,0.62)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.10)";
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.fillStyle = LABEL;
+  ctx.font = `700 18px ${FONT}`;
+  ctx.fillText("PRICE (SOL)", x + 24, y + 38);
+  if (inRange != null) {
+    pill(ctx, inRange ? "IN RANGE" : "OUT OF RANGE", x + w - 22, y + 16, {
+      color: inRange ? GREEN : RED, border: inRange ? GREEN : RED, fill: "rgba(0,0,0,0.2)", size: 15, alignRight: true,
+    });
+  }
+
+  const cx = x + 24, cw = w - 48, cy = y + 74, ch = h - 74 - 64;
+  const list = (candles || []).filter((c) => [c.o, c.h, c.l, c.c].every((v) => Number.isFinite(v) && v > 0));
+  if (list.length < 2) {
+    ctx.fillStyle = MUTED;
+    ctx.font = `600 18px ${FONT}`;
+    ctx.fillText("Chart tidak tersedia", cx + cw / 2 - 90, cy + ch / 2);
+    return;
+  }
+  const hasRange = Number.isFinite(rangeLow) && Number.isFinite(rangeHigh) && rangeHigh > rangeLow;
+  const vals = list.flatMap((c) => [c.h, c.l]);
+  if (hasRange) vals.push(rangeLow, rangeHigh);
+  if (Number.isFinite(exitPrice) && exitPrice > 0) vals.push(exitPrice);
+  // Log scale: DLMM bins are geometric, so every bin gets the same height.
+  const lg = (v) => Math.log(v);
+  const vHi = Math.max(...vals), vLo = Math.min(...vals);
+  const pad = (lg(vHi) - lg(vLo)) * 0.08 || 0.01;
+  const top = lg(vHi) + pad, bot = lg(vLo) - pad;
+  const py = (p) => cy + ((top - lg(p)) / (top - bot)) * ch;
+  const t0 = list[0].t, t1 = Math.max(list.at(-1).t, Number.isFinite(exitTime) ? exitTime : 0);
+  const px = (t) => cx + (t1 === t0 ? 0 : ((t - t0) / (t1 - t0)) * cw);
+  const bw = Math.max(2, Math.min(12, (cw / list.length) * 0.6));
+
+  // position range band (real lower/upper bin prices)
+  if (hasRange) {
+    const yh = py(rangeHigh), yl = py(rangeLow);
+    ctx.fillStyle = inRange === false ? "rgba(255,122,122,0.10)" : "rgba(79,227,176,0.10)";
+    ctx.fillRect(cx, yh, cw, yl - yh);
+    ctx.strokeStyle = inRange === false ? "rgba(255,122,122,0.8)" : "rgba(79,227,176,0.8)";
+    ctx.lineWidth = 1.5;
+    for (const yy of [yh, yl]) { ctx.beginPath(); ctx.moveTo(cx, yy); ctx.lineTo(cx + cw, yy); ctx.stroke(); }
+  }
+
+  // entry price dashed guide
+  const ep = Number.isFinite(entryPrice) ? entryPrice : null;
+  if (ep && ep <= top && ep >= bot) {
+    ctx.setLineDash([6, 6]);
+    ctx.strokeStyle = "rgba(255,255,255,0.55)";
+    ctx.beginPath(); ctx.moveTo(cx, py(ep)); ctx.lineTo(cx + cw, py(ep)); ctx.stroke();
+    ctx.setLineDash([]);
+  }
+
+  for (const c of list) {
+    const up = c.c >= c.o;
+    ctx.strokeStyle = ctx.fillStyle = up ? GREEN : RED;
+    const xm = px(c.t);
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(xm, py(c.h)); ctx.lineTo(xm, py(c.l)); ctx.stroke();
+    const yTop = py(Math.max(c.o, c.c)), yBot = py(Math.min(c.o, c.c));
+    ctx.fillRect(xm - bw / 2, yTop, bw, Math.max(1.5, yBot - yTop));
+  }
+
+  const marker = (t, price, label, color) => {
+    if (!Number.isFinite(t)) return;
+    const xm = Math.min(cx + cw, Math.max(cx, px(t)));
+    ctx.setLineDash([5, 5]);
+    ctx.strokeStyle = "rgba(190,200,255,0.65)";
+    ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(xm, cy - 6); ctx.lineTo(xm, cy + ch); ctx.stroke();
+    ctx.setLineDash([]);
+    if (Number.isFinite(price)) {
+      ctx.beginPath(); ctx.arc(xm, py(price), 6, 0, Math.PI * 2);
+      ctx.fillStyle = color; ctx.fill();
+      ctx.strokeStyle = "rgba(0,0,0,0.6)"; ctx.lineWidth = 2; ctx.stroke();
+    }
+    return xm;
+  };
+  const ex = marker(entryTime, entryPrice, "ENTRY", "#FFFFFF");
+  const xx = marker(exitTime, exitPrice, "EXIT", GREEN);
+  // tags, kept apart so they never overlap
+  ctx.font = `700 13px ${FONT}`;
+  const tag = (xm, text) => {
+    const tw = ctx.measureText(text).width + 16;
+    const x0 = Math.min(cx + cw - tw, Math.max(cx, xm - tw / 2));
+    roundRect(ctx, x0, cy - 30, tw, 22, 11);
+    ctx.fillStyle = "rgba(10,12,20,0.85)"; ctx.fill();
+    ctx.strokeStyle = "rgba(190,200,255,0.6)"; ctx.lineWidth = 1; ctx.stroke();
+    ctx.fillStyle = "#fff";
+    ctx.fillText(text, x0 + 8, cy - 14);
+    return [x0, x0 + tw];
+  };
+  let entryBox = null;
+  if (ex != null) entryBox = tag(ex, "ENTRY");
+  if (xx != null) {
+    const tw = ctx.measureText("EXIT").width + 16;
+    let xm = xx;
+    if (entryBox && xx - tw / 2 < entryBox[1] + 6) xm = entryBox[1] + 6 + tw / 2;
+    tag(xm, "EXIT");
+  }
+
+  ctx.fillStyle = MUTED;
+  ctx.font = `700 16px ${FONT}`;
+  // HIGH/LOW = position range edges when known (like the reference card), else candle extremes.
+  const hiV = hasRange ? rangeHigh : Math.max(...list.map((c) => c.h));
+  const loV = hasRange ? rangeLow : Math.min(...list.map((c) => c.l));
+  ctx.fillText(`HIGH ${fmtPrice(hiV)}`, cx, y + h - 26);
+  const lowText = `LOW ${fmtPrice(loV)}`;
+  ctx.fillText(lowText, cx + cw - ctx.measureText(lowText).width, y + h - 26);
+}
+
 /**
- * renderPnlCard({ win, pair, strategy, pnlUsd, pnlPct, durationText, closedAt })
- * -> Buffer PNG. Throw kalau background tidak ada / render gagal (caller fallback ke teks).
+ * renderPnlCard({ win, pair, pnlUsd, pnlPct, depositUsd, exitValueUsd, feesUsd, durationText,
+ *   strategy, bins, exitLabel, candles, entryTime, exitTime, entryPrice, exitPrice, inRange, closedAt })
+ * -> PNG Buffer. Throws when rendering fails (caller falls back to text).
  */
-export async function renderPnlCard({ win, pair, strategy, pnlUsd, pnlPct, durationText, closedAt }) {
+export async function renderPnlCard(o) {
   ensureFonts();
-  const bgPath = path.join(ROOT, win ? "win.png" : "lose.png");
-  const img = await loadImage(bgPath);
+  const win = o.win ?? Number(o.pnlUsd) >= 0;
+  const custom = customBackgroundPath(win ? "win" : "lose");
+  let img;
+  try {
+    img = await loadImage(custom || path.join(ROOT, win ? "win.png" : "lose.png"));
+  } catch {
+    img = await loadImage(path.join(ROOT, win ? "win.png" : "lose.png"));
+  }
 
   const canvas = createCanvas(W, H);
   const ctx = canvas.getContext("2d");
   drawCover(ctx, img);
-
-  // scrim tipis global agar teks kontras
-  ctx.fillStyle = "rgba(6,6,12,0.18)";
+  // left-to-right dark gradient for readability, like the reference
+  const g = ctx.createLinearGradient(0, 0, W, 0);
+  g.addColorStop(0, "rgba(8,10,16,0.82)");
+  g.addColorStop(0.45, "rgba(8,10,16,0.55)");
+  g.addColorStop(1, "rgba(8,10,16,0.35)");
+  ctx.fillStyle = g;
   ctx.fillRect(0, 0, W, H);
 
-  // panel data kiri-atas
-  const px = 42, py = 42, pw = 520, ph = 330;
-  roundRect(ctx, px, py, pw, ph, 22);
-  ctx.fillStyle = "rgba(10,10,18,0.78)";
-  ctx.fill();
-  ctx.strokeStyle = win ? "rgba(32,201,151,0.55)" : "rgba(255,77,109,0.55)";
-  ctx.lineWidth = 2;
-  ctx.stroke();
+  // brand
+  roundRect(ctx, 48, 36, 52, 52, 12);
+  ctx.fillStyle = "#FFFFFF"; ctx.fill();
+  ctx.fillStyle = "#0B0D14"; ctx.font = `800 34px ${FONT}`;
+  ctx.fillText("M", 60, 75);
+  ctx.fillStyle = "#FFFFFF"; ctx.font = `800 26px ${FONT}`;
+  ctx.fillText("BOT DLMM METEORA", 116, o.subtitle ? 60 : 72);
+  if (o.subtitle) {
+    ctx.fillStyle = MUTED; ctx.font = `600 15px ${FONT}`;
+    ctx.fillText(o.subtitle, 116, 84);
+  }
 
+  // pair + pnl
+  ctx.fillStyle = "#FFFFFF"; ctx.font = `800 34px ${FONT}`;
+  ctx.fillText(String(o.pair || "?").slice(0, 18), 48, 160);
+  ctx.fillStyle = LABEL; ctx.font = `700 16px ${FONT}`;
+  ctx.fillText("PNL (USD)", 48, 226);
   const color = win ? GREEN : RED;
-  const sign = Number(pnlUsd) >= 0 ? "+" : "-";
-  let y = py + 56;
+  ctx.fillStyle = color; ctx.font = `800 86px ${FONT}`;
+  ctx.fillText(`${Number(o.pnlUsd) >= 0 ? "+" : "-"}$${Math.abs(Number(o.pnlUsd) || 0).toFixed(2)}`, 44, 318);
+  ctx.font = `700 30px ${FONT}`;
+  ctx.fillText(`${Number(o.pnlPct) >= 0 ? "+" : ""}${(Number(o.pnlPct) || 0).toFixed(2)}%`, 48, 362);
 
-  ctx.textBaseline = "alphabetic";
-  ctx.fillStyle = "#9AA0B4";
-  ctx.font = `700 22px ${FONT}`;
-  ctx.fillText("PUREXBT — MANUAL DLMM", px + 32, y);
+  // stats grid
+  const stats = [
+    ["DEPOSIT", o.depositUsd != null ? money(o.depositUsd) : "—"],
+    ["EXIT VALUE", o.exitValueUsd != null ? money(o.exitValueUsd) : "—"],
+    ["FEES", o.feesUsd != null ? money(o.feesUsd) : "—"],
+    ["DURATION", o.durationText || "—"],
+    ["STRATEGY", o.strategy || "—"],
+    [o.binsLabel || "BINS", o.bins != null ? String(o.bins) : "—"],
+  ];
+  stats.forEach(([k, v], i) => {
+    const sx = 48 + (i % 2) * 230, sy = 420 + Math.floor(i / 2) * 78;
+    ctx.fillStyle = LABEL; ctx.font = `700 15px ${FONT}`;
+    ctx.fillText(k, sx, sy);
+    ctx.fillStyle = "#FFFFFF"; ctx.font = `800 26px ${FONT}`;
+    ctx.fillText(String(v).slice(0, 14), sx, sy + 34);
+  });
+  ctx.strokeStyle = "rgba(255,255,255,0.18)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(48, 628); ctx.lineTo(500, 628); ctx.stroke();
+  ctx.fillStyle = MUTED; ctx.font = `700 14px ${FONT}`;
+  ctx.fillText("LP POSITION RESULT", 48, 652);
 
-  y += 52;
-  ctx.fillStyle = "#FFFFFF";
-  ctx.font = `800 40px ${FONT}`;
-  ctx.fillText(String(pair || "?").slice(0, 20), px + 32, y);
-
-  y += 78;
-  ctx.fillStyle = color;
-  ctx.font = `800 64px ${FONT}`;
-  ctx.fillText(`${sign}$${Math.abs(Number(pnlUsd) || 0).toFixed(2)}`, px + 32, y);
-
-  y += 48;
-  ctx.font = `700 32px ${FONT}`;
-  ctx.fillText(`${Number(pnlPct) >= 0 ? "+" : ""}${(Number(pnlPct) || 0).toFixed(2)}%`, px + 32, y);
-
-  y += 52;
-  ctx.fillStyle = "#C9CDDC";
-  ctx.font = `600 24px ${FONT}`;
-  const detail = [strategy || null, durationText ? `Durasi ${durationText}` : null].filter(Boolean).join("   •   ");
-  if (detail) ctx.fillText(detail, px + 32, y);
-
-  // status besar kanan-bawah + timestamp
-  ctx.fillStyle = color;
-  ctx.font = `800 54px ${FONT}`;
-  const label = win ? "PROFIT" : "LOSS";
-  const lw = ctx.measureText(label).width;
-  ctx.fillText(label, W - lw - 48, H - 88);
-
-  ctx.fillStyle = "rgba(255,255,255,0.75)";
-  ctx.font = `600 20px ${FONT}`;
-  const ts = closedAt || new Date().toISOString().replace("T", " ").slice(0, 19) + " UTC";
-  const tw = ctx.measureText(ts).width;
-  ctx.fillText(ts, W - tw - 48, H - 44);
+  // right side
+  pill(ctx, o.exitLabel || "MANUAL EXIT", W - 48, 36, { size: 17, alignRight: true, fill: "rgba(0,0,0,0.2)" });
+  drawChart(ctx, 600, 104, 552, 500, o);
+  ctx.fillStyle = MUTED; ctx.font = `600 16px ${FONT}`;
+  const ts = o.closedAt || `${new Date().toISOString().replace("T", " ").slice(0, 16)} UTC`;
+  ctx.fillText(ts, W - 48 - ctx.measureText(ts).width, 646);
 
   return canvas.toBuffer("image/png");
 }
 
-// durasi "3j 12m" dari ISO opened_at; null kalau tidak diketahui
+// ─── Price candles for the chart ────────────────────────────────
+
+/** 1-minute candles in SOL from GeckoTerminal (works for DLMM and DLMM Pro pools). */
+export async function fetchCandles(pool, fromSec, toSec = Math.floor(Date.now() / 1000)) {
+  const span = Math.max(60, toSec - fromSec);
+  // keep ~40-120 candles: pick the aggregation that fits the position age
+  const [tf, agg] = span <= 2 * 3600 ? ["minute", 1] : span <= 10 * 3600 ? ["minute", 5]
+    : span <= 30 * 3600 ? ["minute", 15] : span <= 5 * 86400 ? ["hour", 1] : ["hour", 4];
+  const step = (tf === "minute" ? 60 : 3600) * agg;
+  const before = Math.ceil(span / step * 0.6) + 5; // some context before entry
+  const limit = Math.min(1000, Math.ceil(span / step) + before + 2);
+  const url = `https://api.geckoterminal.com/api/v2/networks/solana/pools/${pool}/ohlcv/${tf}?aggregate=${agg}&limit=${limit}&before_timestamp=${toSec + step}&currency=token`;
+  const res = await fetch(url, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(6000) });
+  if (!res.ok) throw new Error(`GeckoTerminal ${res.status}`);
+  const body = await res.json();
+  const rows = body?.data?.attributes?.ohlcv_list || [];
+  return rows
+    .map(([t, o, h, l, c]) => ({ t, o: Number(o), h: Number(h), l: Number(l), c: Number(c) }))
+    .filter((c) => c.t >= fromSec - before * step && c.t <= toSec + step)
+    .sort((a, b) => a.t - b.t);
+}
+
+/** Price at time t (close of the last candle at or before t). */
+export function priceAt(candles, t) {
+  let p = null;
+  for (const c of candles) { if (c.t <= t) p = c.c; else break; }
+  return p ?? candles[0]?.o ?? null;
+}
+
+// "3j 12m" from an ISO opened_at; null when unknown
 export function durationSince(openedAtIso) {
   if (!openedAtIso) return null;
   const ms = Date.now() - new Date(openedAtIso).getTime();

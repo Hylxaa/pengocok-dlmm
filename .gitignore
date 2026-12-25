@@ -5,3 +5,14 @@ settings.json
 history.json
 *.log
 logs/
+# runtime state (lives in STORE_DIR, never commit)
+wallets.json
+rpcs.json
+auto-flip.json
+close-watch.json
+strategy-cache.json
+card-bg*.img
+positions.*.json
+history.*.json
+*.tmp
+.*.mjs

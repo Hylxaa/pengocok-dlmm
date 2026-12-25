@@ -11,6 +11,8 @@ import bs58 from "bs58";
 import { config, MIN_SAFE_BINS_BELOW } from "../config.js";
 import { log } from "../logger.js";
 import { normalizeMint } from "./wallet.js";
+import { getConnection as getActiveConnection } from "../rpcs.js";
+import { getActiveKeypair } from "../wallets.js";
 
 // ─── Lazy SDK loader ───────────────────────────────────────────
 // @meteora-ag/dlmm → @coral-xyz/anchor uses CJS directory imports
@@ -60,21 +62,11 @@ let _connection = null;
 let _wallet = null;
 
 function getConnection() {
-  if (!_connection) {
-    _connection = new Connection(process.env.RPC_URL, "confirmed");
-  }
-  return _connection;
+  return getActiveConnection();
 }
 
 function getWallet() {
-  if (!_wallet) {
-    if (!process.env.WALLET_PRIVATE_KEY) {
-      throw new Error("WALLET_PRIVATE_KEY not set");
-    }
-    _wallet = Keypair.fromSecretKey(bs58.decode(process.env.WALLET_PRIVATE_KEY));
-    log("init", `Wallet: ${_wallet.publicKey.toString()}`);
-  }
-  return _wallet;
+  return getActiveKeypair();
 }
 
 function getDlmmProgramId() {
@@ -498,10 +490,11 @@ export async function closePosition({ position_address, pool_address }) {
     const claimTxHashes = [];
     const closeTxHashes = [];
 
-    // ─── Pre-flight: verify position is actually still open on-chain ───
+    // ─── Pre-flight: one read; also tells whether the position is still open ───
     // Prevents "AccountOwnedByWrongProgram" (0xbbf) on already-closed positions.
+    let posData;
     try {
-      await pool.getPosition(positionPubKey);
+      posData = await pool.getPosition(positionPubKey);
     } catch {
       log("close", "Position not found on-chain — treating as already closed");
       return {
@@ -516,14 +509,21 @@ export async function closePosition({ position_address, pool_address }) {
         note: "Position was already closed on-chain. No transaction sent.",
       };
     }
+    const processed = posData?.positionData;
+    const closeFromBinId = processed?.lowerBinId ?? -887272;
+    const closeToBinId = processed?.upperBinId ?? 887272;
+    const bins = Array.isArray(processed?.positionBinData) ? processed.positionBinData : [];
+    // Unknown layout → assume liquidity (safe path: remove + claim + close).
+    const hasLiquidity = processed ? bins.some((bin) => new BN(bin.positionLiquidity || "0").gt(new BN(0))) : true;
 
-    // ─── Step 1: Claim Fees (to clear account state) ───────────
-    try {
+    // ─── Step 1: separate claim only when there is no liquidity to remove ───
+    // removeLiquidity(shouldClaimAndClose) already claims fees + rewards and closes in the
+    // same tx, so a separate claim would just cost an extra confirmation.
+    if (!hasLiquidity) try {
       log("close", `Step 1: Claiming fees for ${position_address}`);
-      const positionData = await pool.getPosition(positionPubKey);
       const claimTxs = await pool.claimSwapFee({
         owner: wallet.publicKey,
-        position: positionData,
+        position: posData,
       });
       if (claimTxs && claimTxs.length > 0) {
         for (const tx of claimTxs) {
@@ -537,22 +537,6 @@ export async function closePosition({ position_address, pool_address }) {
     }
 
     // ─── Step 2: Remove Liquidity & Close ──────────────────────
-    let hasLiquidity = false;
-    let closeFromBinId = -887272;
-    let closeToBinId = 887272;
-    try {
-      const positionDataForClose = await pool.getPosition(positionPubKey);
-      const processed = positionDataForClose?.positionData;
-      if (processed) {
-        closeFromBinId = processed.lowerBinId ?? closeFromBinId;
-        closeToBinId = processed.upperBinId ?? closeToBinId;
-        const bins = Array.isArray(processed.positionBinData) ? processed.positionBinData : [];
-        hasLiquidity = bins.some((bin) => new BN(bin.positionLiquidity || "0").gt(new BN(0)));
-      }
-    } catch (e) {
-      log("close_warn", `Could not check liquidity state: ${e.message}`);
-    }
-
     if (hasLiquidity) {
       log("close", `Step 2: Removing liquidity and closing account`);
       const closeTx = await pool.removeLiquidity({
@@ -579,9 +563,7 @@ export async function closePosition({ position_address, pool_address }) {
     }
     const txHashes = [...claimTxHashes, ...closeTxHashes];
     log("close", `SUCCESS txs: ${txHashes.join(", ")}`);
-    // Wait for RPC to reflect withdrawn balances before returning — prevents
-    // seeing zero balance when attempting post-close swap
-    await new Promise(r => setTimeout(r, 5000));
+    // No fixed wait: txs are confirmed; the sell step reads the token balance directly.
 
     return {
       success: true,
@@ -595,5 +577,132 @@ export async function closePosition({ position_address, pool_address }) {
   } catch (error) {
     log("close_error", error.message);
     return { success: false, error: error.message };
+  }
+}
+
+// ─── Withdraw & Add (flip one side of a position with a new strategy) ─────────
+// Only bins that hold the selected asset alone are touched: token-only bins sit
+// above the active bin, SOL-only bins below it. Mixed bins and the active bin are
+// skipped. The position and its range stay unchanged; nothing is sold or closed.
+
+const toBig = (v) => {
+  const s = String(v ?? "0").split(".")[0];
+  return /^-?\d+$/.test(s) ? BigInt(s) : 0n;
+};
+
+/** Bins holding only the selected asset, excluding the active bin and mixed bins. */
+export function selectFlipBins(bins, activeBin, side) {
+  const isToken = side === "token";
+  const targets = bins.filter((b) => {
+    if (b.binId === activeBin) return false;
+    const x = toBig(b.positionXAmount), y = toBig(b.positionYAmount);
+    return isToken ? (b.binId > activeBin && x > 0n && y === 0n) : (b.binId < activeBin && y > 0n && x === 0n);
+  });
+  return {
+    binIds: targets.map((b) => b.binId).sort((a, b) => a - b),
+    amountRaw: targets.reduce((sum, b) => sum + (isToken ? toBig(b.positionXAmount) : toBig(b.positionYAmount)), 0n),
+  };
+}
+
+/** Read-only plan: which bins would be flipped and how much is in them. */
+export async function planWithdrawAdd({ pool_address, position_address, side }) {
+  poolCache.delete(pool_address);
+  const pool = await getPool(pool_address);
+  const active = await pool.getActiveBin();
+  const pos = await pool.getPosition(new PublicKey(position_address));
+  const data = pos.positionData;
+  const bins = Array.isArray(data?.positionBinData) ? data.positionBinData : [];
+  const isToken = side === "token";
+  const { binIds: ids, amountRaw } = selectFlipBins(bins, active.binId, side);
+  return {
+    side,
+    pool,
+    lower: data?.lowerBinId ?? null,
+    upper: data?.upperBinId ?? null,
+    activeBin: active.binId,
+    price: pool.fromPricePerLamport(Number(active.price)).toString(),
+    binIds: ids,
+    fromBinId: ids[0] ?? null,
+    toBinId: ids.at(-1) ?? null,
+    amountRaw,
+    decimals: isToken ? pool.tokenX.mint.decimals : pool.tokenY.mint.decimals,
+    mint: (isToken ? pool.lbPair.tokenXMint : pool.lbPair.tokenYMint).toString(),
+  };
+}
+
+async function sideBalance(conn, owner, plan) {
+  if (plan.side === "sol") return BigInt(await conn.getBalance(owner, "confirmed"));
+  const res = await conn.getParsedTokenAccountsByOwner(owner, { mint: new PublicKey(plan.mint) }, "confirmed");
+  return res.value.reduce((s, a) => s + toBig(a.account.data.parsed?.info?.tokenAmount?.amount), 0n);
+}
+
+/**
+ * Withdraw 100% from the selected side's bins and re-add the same asset into the
+ * same bins with `strategy`. `owner` defaults to the active wallet.
+ */
+export async function withdrawAndAdd({ pool_address, position_address, side, strategy, owner }) {
+  const { StrategyType } = await getDLMM();
+  const strategyType = { spot: StrategyType.Spot, curve: StrategyType.Curve, bid_ask: StrategyType.BidAsk }[strategy];
+  if (strategyType === undefined) return { success: false, error: `Strategy tidak valid: ${strategy}` };
+  let plan;
+  try {
+    plan = await planWithdrawAdd({ pool_address, position_address, side });
+  } catch (e) {
+    return { success: false, error: e.message, position_missing: /not found|Account does not exist|discriminator/i.test(e.message) };
+  }
+  if (!plan.binIds.length || plan.amountRaw <= 0n) {
+    return { success: true, skipped: true, reason: `Tidak ada bin ${side === "token" ? "token" : "SOL"}-only untuk diproses.`, plan };
+  }
+  if (process.env.DRY_RUN === "true") {
+    return { success: true, dry_run: true, plan, message: "DRY RUN — no transaction sent" };
+  }
+
+  const wallet = owner || getWallet();
+  const conn = getConnection();
+  const positionPubKey = new PublicKey(position_address);
+  const removeTxs = [];
+  const addTxs = [];
+  try {
+    const before = await sideBalance(conn, wallet.publicKey, plan);
+    const txs = await plan.pool.removeLiquidity({
+      user: wallet.publicKey,
+      position: positionPubKey,
+      fromBinId: plan.fromBinId,
+      toBinId: plan.toBinId,
+      bps: new BN(10000),
+      shouldClaimAndClose: false,
+    });
+    for (const tx of Array.isArray(txs) ? txs : [txs]) removeTxs.push(await sendAndConfirmTransaction(conn, tx, [wallet]));
+    log("flip", `withdraw ${side} bins ${plan.fromBinId}..${plan.toBinId}: ${removeTxs.join(", ")}`);
+
+    const after = await sideBalance(conn, wallet.publicKey, plan);
+    // Re-add only what actually came back (SOL delta is net of tx fees).
+    let amount = after - before;
+    if (amount > plan.amountRaw) amount = plan.amountRaw;
+    if (amount <= 0n) throw new Error("Saldo hasil withdraw tidak terbaca");
+
+    // The active bin may have moved while withdrawing: keep the re-add on the correct side.
+    poolCache.delete(pool_address);
+    const pool = await getPool(pool_address);
+    const active = (await pool.getActiveBin()).binId;
+    let lo = plan.fromBinId, hi = plan.toBinId;
+    if (side === "token") lo = Math.max(lo, active + 1);
+    else hi = Math.min(hi, active - 1);
+    if (lo > hi) throw new Error(`Harga bergerak masuk ke range (${active}); aset disimpan di wallet`);
+
+    const add = await pool.addLiquidityByStrategyChunkable({
+      positionPubKey,
+      user: wallet.publicKey,
+      totalXAmount: new BN(side === "token" ? amount.toString() : "0"),
+      totalYAmount: new BN(side === "sol" ? amount.toString() : "0"),
+      strategy: { minBinId: lo, maxBinId: hi, strategyType, singleSidedX: side === "token" },
+      slippage: 10,
+    });
+    for (const tx of Array.isArray(add) ? add : [add]) addTxs.push(await sendAndConfirmTransaction(conn, tx, [wallet]));
+    log("flip", `add ${side} ${strategy} bins ${lo}..${hi}: ${addTxs.join(", ")}`);
+    return { success: true, plan, activeBin: active, range: [lo, hi], amountRaw: amount, remove_txs: removeTxs, add_txs: addTxs };
+  } catch (e) {
+    log("flip_error", e.message);
+    return { success: false, error: e.message, partial: removeTxs.length > 0 && addTxs.length === 0, remove_txs: removeTxs, add_txs: addTxs, plan };
   }
 }

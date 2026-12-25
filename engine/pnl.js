@@ -1,8 +1,10 @@
 import { Connection, PublicKey } from "@solana/web3.js";
+import { getConnection as getActiveConnection } from "../rpcs.js";
 import { config } from "../config.js";
 import { log } from "../logger.js";
 
 import { loadPositions } from "../store.js";
+import { computeProPositions } from "./dlmmPro.js";
 
 // Pengganti state registry agent: baca positions.json bot.
 // PENTING untuk cost basis — deposit Meteora belum keindex utk posisi baru,
@@ -43,13 +45,8 @@ async function loadDlmmSdk() {
   return _DLMM;
 }
 
-let _pnlConnection = null;
 function getPnlConnection() {
-  if (!_pnlConnection) {
-    const url = config.pnl?.rpcUrl || process.env.RPC_URL;
-    _pnlConnection = new Connection(url, "confirmed");
-  }
-  return _pnlConnection;
+  return getActiveConnection();
 }
 
 function safeNum(value) {
@@ -95,8 +92,12 @@ export async function fetchMeteoraPnlForPool(poolAddress, walletAddress) {
   }
 }
 
+// Token symbols seen in Jupiter responses, used to name positions opened outside the bot.
+const _symbols = new Map();
+export const symbolOf = (mint) => _symbols.get(mint) || null;
+
 // ─── Jupiter prices (never cached) ──────────────────────────────
-async function getJupiterPrices(mints) {
+export async function getJupiterPrices(mints) {
   const list = unique(mints.map((m) => String(m).trim()));
   if (!list.length) return {};
   try {
@@ -104,7 +105,10 @@ async function getJupiterPrices(mints) {
     if (!res.ok) throw new Error(`Jupiter ${res.status}`);
     const assets = await res.json();
     const out = {};
-    for (const a of assets) out[a.id] = maybeNum(a.usdPrice);
+    for (const a of assets) {
+      out[a.id] = maybeNum(a.usdPrice);
+      if (a.symbol) _symbols.set(a.id, String(a.symbol));
+    }
     return out;
   } catch (e) {
     log("pnl_price", `Jupiter price fetch failed: ${e.message}`);
@@ -227,7 +231,9 @@ function buildPosition(f, prices, solUsd, meteora, solMode) {
   return {
     position:           f.position,
     pool:               f.pool,
-    pair:               tracked?.pool_name || poolNameFromMemory(f.pool) || (meteora ? `${meteora.tokenX ?? "?"}/${meteora.tokenY ?? "SOL"}` : "?/SOL"),
+    pair:               tracked?.pool_name || poolNameFromMemory(f.pool)
+                          || (_symbols.get(f.baseMint) ? `${_symbols.get(f.baseMint)}-SOL` : null)
+                          || (meteora ? `${meteora.tokenX ?? "?"}/${meteora.tokenY ?? "SOL"}` : "?/SOL"),
     base_mint:          f.baseMint,
     lower_bin:          f.lower ?? tracked?.bin_range?.min ?? null,
     upper_bin:          f.upper ?? tracked?.bin_range?.max ?? null,
@@ -238,6 +244,9 @@ function buildPosition(f, prices, solUsd, meteora, solMode) {
     unclaimed_fees_true_usd: round(claimableUsd),
     total_value_usd:    round(solMode ? balancesSol : balancesUsd),
     total_value_true_usd: round(balancesUsd),
+    total_value_sol:    round(balancesSol, 6),
+    pnl_sol:            round(pnlSol, 6),
+    sol_price_usd:      solUsd ?? null,
     collected_fees_usd: round(solMode ? claimedSol : claimedUsd),
     collected_fees_true_usd: round(claimedUsd),
     pnl_usd:            round(solMode ? pnlSol : pnlUsd),
@@ -251,6 +260,21 @@ function buildPosition(f, prices, solUsd, meteora, solMode) {
     minutes_out_of_range: minutesOutOfRange(f.position),
     token_x_value_usd:  round(xHuman * priceX), /* __CHASEUP__ */
     instruction:        tracked?.instruction ?? null,
+    // Real prices (token in SOL) of the range edges and the active bin, for the PnL card chart.
+    ...binPrices(f),
+  };
+}
+
+/** Price of bin b = (1 + binStep/10000)^b · 10^(decX-decY); range covers lower bin .. upper bin inclusive. */
+function binPrices(f) {
+  if (!(f.binStep > 0) || f.lower == null || f.upper == null) return {};
+  const base = 1 + f.binStep / 10000, scale = 10 ** (f.decX - f.decY);
+  const at = (b) => base ** b * scale;
+  return {
+    range_price_low: at(f.lower),
+    range_price_high: at(f.upper + 1),
+    pool_price: f.active != null ? at(f.active) : null,
+    bin_step: f.binStep,
   };
 }
 
@@ -269,18 +293,24 @@ export async function computePositions(walletAddress) {
     log("pnl_tick", `RPC poller alive — ${n} position(s) tracked (tick #${_pollCount})`);
   }
 
+  // DLMM Pro (tick pools) is read separately; a Pro failure must not hide classic positions.
+  let proFailed = false;
+  const proPromise = computeProPositions(walletAddress, { prices: getJupiterPrices, symbolOf, solMode })
+    .catch((e) => { proFailed = true; log("pnl_pro_error", e.message); return []; });
+
   const flat = [];
   for (const [lbPairKey, info] of mapEntries(map)) {
     const decX = info?.tokenX?.mint?.decimals ?? 9;
     const decY = info?.tokenY?.mint?.decimals ?? 9;
     const baseMint = info?.tokenX?.mint?.address?.toString?.() ?? null;
     const active = info?.lbPair?.activeId ?? null;
+    const binStep = Number(info?.lbPair?.binStep ?? 0);
     for (const p of info?.lbPairPositionsData || []) {
       const d = p.positionData || {};
       flat.push({
         position: p.publicKey.toString(),
         pool: lbPairKey,
-        baseMint, decX, decY, active,
+        baseMint, decX, decY, active, binStep,
         lower: d.lowerBinId ?? null,
         upper: d.upperBinId ?? null,
         xRaw: d.totalXAmount,
@@ -292,7 +322,8 @@ export async function computePositions(walletAddress) {
   }
 
   if (flat.length === 0) {
-    return { wallet: walletAddress, total_positions: 0, positions: [], source: "rpc" };
+    const pro = await proPromise;
+    return { wallet: walletAddress, total_positions: pro.length, positions: pro, source: "rpc", partial: proFailed };
   }
 
   const [prices, meteoraByPosition] = await Promise.all([
@@ -302,5 +333,6 @@ export async function computePositions(walletAddress) {
   const solUsd = prices[SOL_MINT] ?? null;
 
   const positions = flat.map((f) => buildPosition(f, prices, solUsd, meteoraByPosition[f.position], solMode));
-  return { wallet: walletAddress, total_positions: positions.length, positions, source: "rpc" };
+  positions.push(...(await proPromise));
+  return { wallet: walletAddress, total_positions: positions.length, positions, source: "rpc", partial: proFailed };
 }

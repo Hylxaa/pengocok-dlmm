@@ -1,191 +1,466 @@
-import { sendMessage, sendMessageWithButtons, editMessageWithButtons, sendPhoto } from "../telegram.js";
-import { renderPnlCard, durationSince } from "./pnl-card.js";
+// 📊 Positions: compact list + per-position detail card (opened by the bot or manually on Meteora).
+import { sendMessage, sendMessageWithButtons, sendHtmlWithButtons, editHtmlWithButtons, sendPhoto } from "../telegram.js";
+import { renderPnlCard, durationSince, fetchCandles, priceAt } from "./pnl-card.js";
 import { claimFees, closePosition } from "../engine/dlmm.js";
+import { claimFeesPro, closePositionPro } from "../engine/dlmmPro.js";
 import { computePositions } from "../engine/pnl.js";
-import { getWallet, getWalletBalances, swapToken, normalizeMint } from "../engine/wallet.js";
-import { loadPositions, removePosition, addHistory } from "../store.js";
+import { getWallet, getConnection, swapToken, normalizeMint } from "../engine/wallet.js";
+import { PublicKey } from "@solana/web3.js";
+import { loadPositions, removePosition, addHistory, loadSettings } from "../store.js";
 import { getSession, resetSession } from "./session.js";
-import config from "../config.js";
-import { fmtNum, fmtUsd, shortAddr, solscanTx, strategyLabel } from "./format.js";
+import { fmtUsd, shortAddr, solscanTx, solscanAccount, strategyLabel } from "./format.js";
 import { log } from "../logger.js";
+import { removeAutoCfg } from "../auto-flip.js";
+import { forgetWatched } from "./close-watch.js";
+import { detectStrategy } from "../engine/strategy.js";
 
 const MENU_ROW = [{ text: "⬅️ Menu", callback_data: "menu" }];
+const HEAVY = "━━━━━━━━━━━━━━━━━━━━";
+// Thin solid rule, slightly shorter than the heavy one (matches the reference cards).
+const THIN = "───────────────────";
+const DOTTED = THIN;
+const DASHED = THIN;
+// U+FE0E forces the small text triangle; without it iOS draws the blue ▶️ button emoji.
+const RIGHT = "▶\uFE0E";
+const LEFT = "◀\uFE0E";
+const BAR = 7;
+const SOON = { repo: "Reposition", flip: "Flip", more: "More", tpsl: "TP / SL" };
 
-// Gabung PnL on-chain dengan store lokal. PnL (on-chain) adalah sumber kebenaran
-// daftar posisi; store menambah nama/strategi untuk posisi yang dibuka bot ini.
+const esc = (s) => String(s ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+const signedUsd = (v) => (num(v) < 0 ? "-" : "") + fmtUsd(Math.abs(num(v)));
+const signedPct = (v, dp = 2) => `${num(v) < 0 ? "-" : num(v) > 0 ? "+" : ""}${Math.abs(num(v)).toFixed(dp)}%`;
+const trimSol = (v, dp) => String(Number(num(v).toFixed(dp)));
+const fixedSol = (v) => `${num(v) < 0 ? "-" : ""}${Math.abs(num(v)).toFixed(4)}`;
+
+export function formatAge(minutes) {
+  const m = Math.max(0, Math.floor(num(minutes)));
+  if (m >= 1440) return `${Math.floor(m / 1440)}d ${Math.floor((m % 1440) / 60)}h`;
+  if (m >= 60) return `${Math.floor(m / 60)}h ${m % 60}m`;
+  return `${m}m`;
+}
+
+export function updatedAt(now = new Date()) {
+  return `${now.toLocaleTimeString("en-GB", { timeZone: "Asia/Jakarta", hour12: false })} WIB`;
+}
+
+// ─── Data ────────────────────────────────────────────────────────
+
+// Merge on-chain PnL with the local store (name/strategy for bot-opened positions).
 async function buildPositionList() {
   const wallet = getWallet().publicKey.toString();
   const pnl = await computePositions(wallet);
   const stored = loadPositions();
-  return (pnl.positions || []).map((p) => {
+  const list = (pnl.positions || []).map((p) => {
     const meta = stored.find((s) => s.position === p.position) || {};
     return { ...meta, ...p };
   });
+  getSession().data.posList = list;
+  return list;
 }
 
-function positionName(p) {
-  return p.pool_name || p.pair || shortAddr(p.pool);
+export async function findPosition(address, fresh = false) {
+  const cached = getSession().data.posList;
+  if (!fresh && cached) {
+    const hit = cached.find((p) => p.position === address);
+    if (hit) return hit;
+  }
+  return (await buildPositionList()).find((p) => p.position === address) || null;
 }
 
-function positionLine(p, i) {
-  const inRange = p.in_range == null ? "?" : p.in_range ? "🟢 in-range" : "🔴 OUT OF RANGE";
+const positionName = (p) => p.pool_name || p.pair || shortAddr(p.pool);
+const valueUsd = (p) => num(p.total_value_true_usd ?? p.total_value_usd);
+const pnlUsd = (p) => num(p.pnl_true_usd ?? p.pnl_usd);
+const feesUsd = (p) => num(p.unclaimed_fees_true_usd ?? p.unclaimed_fees_usd);
+const claimedUsd = (p) => num(p.collected_fees_true_usd ?? p.collected_fees_usd);
+const isPrivate = () => Boolean(getSession().data.privateMode);
+const money = (s) => (isPrivate() ? "•••" : s);
+
+// ─── List ────────────────────────────────────────────────────────
+
+export function listText(list, now = new Date()) {
+  const oor = list.filter((p) => p.in_range === false).length;
+  const totalValue = list.reduce((s, p) => s + valueUsd(p), 0);
+  const totalFees = list.reduce((s, p) => s + feesUsd(p), 0);
+  const totalPnl = list.reduce((s, p) => s + pnlUsd(p), 0);
+  const basis = totalValue - totalPnl;
+  const totalPct = basis > 0 ? (totalPnl / basis) * 100 : 0;
+  const lines = [
+    `📊 <b>Positions</b> · ${list.length} terbuka${oor ? ` · 🔴 ${oor} OOR` : ""}`,
+    HEAVY,
+    ` ├ 💵 Value · <b>${money(fmtUsd(totalValue))}</b>`,
+    ` ├ 🧾 Fees · <b>${money(fmtUsd(totalFees))}</b>`,
+    ` └ ${totalPnl < 0 ? "📉" : "📈"} <b>${money(signedUsd(totalPnl))}</b> (${signedPct(totalPct)})`,
+    DOTTED,
+  ];
+  list.forEach((p, i) => {
+    const pct = num(p.pnl_pct);
+    const arrow = pct < 0 ? "▼" : "▲";
+    lines.push(
+      `${p.in_range === false ? "🚨" : "🟢"} <b>${i + 1}. ${esc(positionName(p))}</b> · ${money(fmtUsd(valueUsd(p)))} · ${arrow} ${pct < 0 ? "-" : "+"}${Math.abs(Math.round(pct))}%`,
+      `   🧾 ${money(fmtUsd(feesUsd(p)))} · ⏱ ${formatAge(p.age_minutes)}`,
+    );
+  });
+  lines.push(DOTTED, `🕐 <i>diperbarui ${updatedAt(now)}</i>`);
+  return lines.join("\n");
+}
+
+export function listButtons(list) {
+  const rows = list.map((p, i) => [{ text: `${i + 1}. ${positionName(p)}`, callback_data: `pos:v:${p.position}` }]);
+  rows.push([{ text: "🔄 Refresh", callback_data: "pos" }, { text: "🚀 Deploy", callback_data: "dep" }]);
+  rows.push(MENU_ROW);
+  return rows;
+}
+
+export async function showPositions(messageId = null) {
+  let list;
+  try {
+    list = await buildPositionList();
+  } catch (e) {
+    log("positions_error", e.message);
+    return sendMessageWithButtons(`❌ Gagal baca posisi: ${e.message}`, [[{ text: "🔄 Refresh", callback_data: "pos" }], MENU_ROW]);
+  }
+  if (!list.length) {
+    const rows = [[{ text: "🔄 Refresh", callback_data: "pos" }, { text: "🚀 Deploy", callback_data: "dep" }], MENU_ROW];
+    const text = `📊 <b>Positions</b> · 0 terbuka\n${HEAVY}\nTidak ada posisi terbuka.\n🕐 <i>diperbarui ${updatedAt()}</i>`;
+    return messageId ? editHtmlWithButtons(text, messageId, rows) : sendHtmlWithButtons(text, rows);
+  }
+  return messageId ? editHtmlWithButtons(listText(list), messageId, listButtons(list)) : sendHtmlWithButtons(listText(list), listButtons(list));
+}
+
+// ─── Detail ──────────────────────────────────────────────────────
+
+const isPro = (p) => p?.kind === "pro";
+const PRO_BAR = 10;
+const pctStr = (v) => `${Number(v.toFixed(1))}%`;
+
+export function rangeBar(p) {
+  const { lower_bin: lo, upper_bin: hi, active_bin: a } = p;
+  if (![lo, hi, a].every(Number.isFinite)) return "▬".repeat(BAR);
+  if (isPro(p) && p.in_range !== false) {
+    const frac = hi === lo ? 1 : Math.min(1, Math.max(0, (a - lo) / (hi - lo)));
+    const at = Math.round(frac * PRO_BAR);
+    return `${"▬".repeat(at)}●${"▬".repeat(PRO_BAR - at)} ${pctStr(frac * 100)}`;
+  }
+  if (a > hi) return `${"▬".repeat(BAR)}${RIGHT}🔴`;
+  if (a < lo) return `🔴${LEFT}${"▬".repeat(BAR)}`;
+  const at = hi === lo ? 0 : Math.round(((a - lo) / (hi - lo)) * (BAR - 1));
+  return `${"▬".repeat(at)}🟢${"▬".repeat(BAR - 1 - at)}`;
+}
+
+function rangeNote(p) {
+  const { lower_bin: lo, upper_bin: hi, active_bin: a } = p;
+  if (![lo, hi, a].every(Number.isFinite)) return null;
+  if (isPro(p)) {
+    if (a > hi) return `🔴 Out of range <b>${a - hi} bins</b> above the range`;
+    if (a < lo) return `🔴 Out of range <b>${lo - a} bins</b> below the range`;
+    return `↕️ Ruang: ▼ ${a - lo} bin · ▲ ${hi - a} bin`;
+  }
+  if (a > hi) return `🔴 Out of range <b>${a - hi} bins</b> above the range`;
+  if (a < lo) return `🔴 Out of range <b>${lo - a} bins</b> below the range`;
+  return `🟢 In range · <b>${hi - a} bins</b> to upper, <b>${a - lo} bins</b> to lower`;
+}
+
+/**
+ * On-chain liquidity per price segment, as % of the thickest one (Pro only).
+ * Overlapping ranges are split at every edge and summed, so the rows never overlap.
+ */
+export function proDistribution(p) {
+  const ranges = (p.tick_ranges || []).map((r) => ({ lower: r.lower, upper: r.upper, l: BigInt(r.liquidity) })).filter((r) => r.l > 0n);
+  if (!ranges.length) return null;
+  const edges = [...new Set(ranges.flatMap((r) => [r.lower, r.upper]))].sort((a, b) => a - b);
+  const segs = [];
+  for (let i = 0; i < edges.length - 1; i++) {
+    const [lo, hi] = [edges[i], edges[i + 1]];
+    const l = ranges.reduce((t, r) => (r.lower <= lo && r.upper >= hi ? t + r.l : t), 0n);
+    if (l > 0n) segs.push({ lo, hi, l });
+  }
+  const shown = segs.slice(0, 20);
+  const peak = shown.reduce((m, s) => (s.l > m ? s.l : m), 0n);
+  const labels = shown.map((s) => `[${s.lo},${s.hi})`);
+  const w = Math.max(...labels.map((l) => l.length));
+  const lines = shown.map((s, i) => {
+    const pct = Number((s.l * 10000n) / peak) / 100;
+    const full = Math.max(1, Math.round((pct / 100) * 8));
+    return `${labels[i].padEnd(w)} ${"█".repeat(full)}${"░".repeat(8 - full)} ${pctStr(pct).padStart(5)}`;
+  });
+  if (segs.length > shown.length) lines.push(`… +${segs.length - shown.length} range`);
+  return `<b>External</b> · On-chain distribution\n<pre>Ticks · liquidity (% of peak)\n${lines.join("\n")}</pre>`;
+}
+
+export function detailText(p, now = new Date()) {
+  const sol = num(p.sol_price_usd);
+  const asSol = (usd) => (sol > 0 ? usd / sol : 0);
+  const v = valueUsd(p), pnl = pnlUsd(p), fees = feesUsd(p);
+  const oor = p.in_range === false;
+  const note = rangeNote(p);
+  const tail = [note, `💰 Fee terklaim · <b>${money(fmtUsd(claimedUsd(p)))}</b>`, `⏱ Umur · <b>${formatAge(p.age_minutes)}</b>`, `📌 ${shortAddr(p.position)}`].filter(Boolean);
+  const dist = isPro(p) ? proDistribution(p) : null;
   return [
-    `${i + 1}. ${positionName(p)}${p.strategy ? ` [${strategyLabel(p.strategy)}]` : ""}`,
-    `   Nilai: ${fmtUsd(p.total_value_usd)} | PnL: ${fmtUsd(p.pnl_usd)} (${fmtNum(p.pnl_pct, 2)}%)`,
-    `   Fees: ${fmtUsd(p.unclaimed_fees_usd)} | ${inRange}`,
+    `📊 <b>${esc(positionName(p))}</b>${p.strategy ? ` · ${esc(strategyLabel(p.strategy))}` : ""}`,
+    HEAVY,
+    `💵 Value · <b>${money(fmtUsd(v))}</b>`,
+    `   ≈ ${money(trimSol(p.total_value_sol ?? asSol(v), 2))} SOL`,
+    `${pnl < 0 ? "📉" : "📈"} PnL · <b>${money(signedUsd(pnl))}</b> (${signedPct(p.pnl_pct)})`,
+    `   ≈ ${money(fixedSol(p.pnl_sol ?? asSol(pnl)))} SOL`,
+    `🧾 Fees · <b>${money(fmtUsd(fees))}</b>`,
+    `   ≈ ${money(fixedSol(p.unclaimed_fees_sol ?? asSol(fees)))} SOL`,
+    DASHED,
+    ` ├ 📐 Bins: ${p.lower_bin ?? "?"} → ${p.upper_bin ?? "?"}`,
+    ` ├ 🎚️ Active: ${p.active_bin ?? "?"}`,
+    ` └ ${rangeBar(p)}`,
+    DASHED,
+    " ├ 🎯 TP off",
+    ` ├ ${isPro(p) ? "🛑" : "🔴"} SL off`,
+    ` └ ${oor ? "🚨 OUT OF RANGE" : isPro(p) ? "🟢 In-range" : "🟢 IN RANGE"}`,
+    DASHED,
+    ...tail.map((l, i) => ` ${i === tail.length - 1 ? "└" : "├"} ${l}`),
+    `🕐 <i>diperbarui ${updatedAt(now)}</i>`,
+    ...(dist ? ["", dist] : []),
   ].join("\n");
 }
 
-async function showPositions(messageId = null) {
-  const list = await buildPositionList();
-  const s = getSession();
-  s.data.posList = list; // index dipakai callback claim/exit
-  const REFRESH_ROW = [{ text: "🔄 Refresh", callback_data: "pos" }, ...MENU_ROW];
-  if (!list.length) {
-    const text = "Tidak ada posisi terbuka.";
-    if (messageId) return editMessageWithButtons(text, messageId, [REFRESH_ROW]);
-    return sendMessageWithButtons(text, [REFRESH_ROW]);
+export function detailButtons(p) {
+  const a = p.position;
+  return [
+    [{ text: "💸 Claim", callback_data: `pos:c:${a}` }],
+    [{ text: "🚪 Exit", callback_data: `pos:x:${a}` }, { text: "🚪 Exit & Sell", callback_data: `pos:xs:${a}` }],
+    [{ text: "🔄 Reposition", callback_data: "pos:soon:repo" }, { text: "🔄 Flip", callback_data: "pos:soon:flip" }, { text: "More", callback_data: `flip:m:${a}` }],
+    [{ text: "🎯 TP / SL", callback_data: "pos:soon:tpsl" }, { text: "🖼️ Card", callback_data: `pos:card:${a}` }, { text: isPrivate() ? "👁️ Show" : "🙈 Private", callback_data: `pos:priv:${a}` }],
+    [{ text: "🌊 Meteora", url: `https://app.meteora.ag/${isPro(p) ? "dlmm-pro" : "dlmm"}/${p.pool}` }, { text: "🔍 Solscan", url: solscanAccount(a) }],
+    [{ text: "⬅️ List", callback_data: "pos" }, { text: "🔄 Refresh", callback_data: `pos:r:${a}` }],
+  ];
+}
+
+async function showDetail(msg, address, fresh = false) {
+  let p;
+  try {
+    p = await findPosition(address, fresh);
+  } catch (e) {
+    return sendMessage(`❌ Gagal baca posisi: ${e.message}`);
   }
-  const text = ["📊 Posisi terbuka:", ...list.map(positionLine),
-    `🕐 ${new Date().toLocaleTimeString("id-ID")}`].join("\n\n");
-  const rows = list.map((p, i) => [
-    { text: `💸 Claim ${i + 1}`, callback_data: `pos:claim:${i}` },
-    { text: `🚪 Exit ${i + 1}`, callback_data: `pos:exit:${i}` },
-  ]);
-  rows.push(REFRESH_ROW);
-  if (messageId) return editMessageWithButtons(text, messageId, rows);
-  return sendMessageWithButtons(text, rows);
+  if (!p) return showPositions(msg.messageId);
+  return editHtmlWithButtons(detailText(p), msg.messageId, detailButtons(p));
 }
 
-function getPos(i) {
-  return getSession().data.posList?.[Number(i)];
+// ─── Actions ─────────────────────────────────────────────────────
+
+const backTo = (a) => [{ text: "❌ Batal", callback_data: `pos:v:${a}` }];
+
+async function confirmClaim(msg, a) {
+  const p = await findPosition(a);
+  if (!p) return showPositions(msg.messageId);
+  return editHtmlWithButtons(`💸 Claim fees <b>${esc(positionName(p))}</b>?\nUnclaimed: <b>${fmtUsd(feesUsd(p))}</b>\nClaim & Sell: fee token langsung dijual ke SOL (cuma hasil claim, token lain di wallet gak disentuh).`, msg.messageId,
+    [[{ text: "✅ Claim & Sell", callback_data: `pos:cs:${a}` }, { text: "Claim aja", callback_data: `pos:cg:${a}` }], backTo(a)]);
 }
 
-async function confirmClaim(msg, i) {
-  const p = getPos(i);
-  if (!p) return sendMessage("Daftar kadaluarsa — buka 📊 Positions lagi.");
-  return editMessageWithButtons(
-    `Claim fees ${positionName(p)}?\nUnclaimed: ${fmtUsd(p.unclaimed_fees_usd)}`,
-    msg.messageId,
-    [[{ text: "✅ Claim", callback_data: `pos:claim:go:${i}` }, { text: "❌ Batal", callback_data: "pos" }]],
-  );
+/** Raw balance of `mint` in the active wallet (all token accounts). */
+async function tokenRaw(mint) {
+  const res = await getConnection().getTokenAccountsByOwner(getWallet().publicKey, { mint: new PublicKey(mint) }, "confirmed");
+  return res.value.reduce((t, a) => t + a.account.data.readBigUInt64LE(64), 0n);
 }
 
-async function doClaim(msg, i) {
-  const p = getPos(i);
-  if (!p) return sendMessage("Daftar kadaluarsa — buka 📊 Positions lagi.");
-  await editMessageWithButtons("⏳ Claiming fees…", msg.messageId, []);
-  const res = await claimFees({ position_address: p.position, pool_address: p.pool });
+/** Amount to sell after a claim: only what the claim added, never older wallet balance. */
+export function claimedDelta(before, after) {
+  return after > before ? after - before : 0n;
+}
+
+async function doClaim(msg, a, sell = false) {
+  const p = await findPosition(a);
+  if (!p) return showPositions(msg.messageId);
+  await editHtmlWithButtons(sell ? "⏳ Claiming fees + jual ke SOL…" : "⏳ Claiming fees…", msg.messageId, []);
+  const mint = sell && p.base_mint ? normalizeMint(p.base_mint) : null;
+  let before = null;
+  if (mint) {
+    try { before = await tokenRaw(mint); } catch (e) { log("sell_error", `claim pre-balance ${mint}: ${e.message}`); }
+  }
+  const res = await (isPro(p) ? claimFeesPro : claimFees)({ position_address: p.position, pool_address: p.pool });
+  if (res.dry_run) return sendMessageWithButtons("🧪 DRY RUN — claim tidak dikirim.", [MENU_ROW]);
   if (!res.success) return sendMessageWithButtons(`❌ Claim gagal: ${res.error}`, [MENU_ROW]);
   const txs = (res.txs || []).map(solscanTx).join("\n");
-  return sendMessageWithButtons(`✅ Fees ${positionName(p)} diklaim.\n${txs}`, [MENU_ROW]);
+  const lines = [`✅ Fees ${positionName(p)} diklaim.`, txs];
+  if (sell) lines.push(await sellClaimed(p, mint, before));
+  return sendMessageWithButtons(lines.filter(Boolean).join("\n"), [MENU_ROW]);
 }
 
-async function confirmExit(msg, i) {
-  const p = getPos(i);
-  if (!p) return sendMessage("Daftar kadaluarsa — buka 📊 Positions lagi.");
-  return editMessageWithButtons(
-    [
-      `⚠️ EXIT ${positionName(p)}?`,
-      `Nilai: ${fmtUsd(p.total_value_usd)} | PnL: ${fmtUsd(p.pnl_usd)} (${fmtNum(p.pnl_pct, 2)}%)`,
-      "Remove liquidity 100% + claim fees + close, lalu auto-swap token ke SOL.",
-    ].join("\n"),
-    msg.messageId,
-    [[{ text: "✅ Exit", callback_data: `pos:exit:go:${i}` }, { text: "❌ Batal", callback_data: "pos" }]],
-  );
-}
-
-// Swap semua token non-SOL/non-USDC bernilai >= $0.50 ke SOL.
-async function sweepToSol() {
-  const results = [];
-  const bal = await getWalletBalances({ force: true });
-  const skip = new Set([config.tokens.sol, config.tokens.usdc]);
-  for (const t of bal.tokens || []) {
-    const usd = Number(t.usd ?? 0);
-    // normalisasi dulu: entri SOL native dari Helius punya varian mint yang
-    // baru jadi wSOL setelah normalizeMint — tanpa ini sweep mencoba SOL->SOL
-    const mint = normalizeMint(t.mint);
-    if (skip.has(mint) || t.symbol === "SOL" || t.symbol === "USDC") continue;
-    if (!Number.isFinite(usd) || usd < 0.5) continue;
-    try {
-      const r = await swapToken({ input_mint: t.mint, output_mint: config.tokens.sol, amount: t.balance });
-      if (r?.success) {
-        results.push(`↩️ ${t.symbol || shortAddr(t.mint)} → SOL (${solscanTx(r.tx)})`);
-      } else {
-        results.push(`⚠️ Gagal swap ${t.symbol || shortAddr(t.mint)}: ${r?.error || "unknown"}`);
-      }
-    } catch (e) {
-      log("sweep_error", `${t.mint}: ${e.message}`);
-      results.push(`⚠️ Gagal swap ${t.symbol || shortAddr(t.mint)}: ${e.message}`);
-    }
-  }
-  return results;
-}
-
-// Kirim PnL card (win.png / lose.png) — best-effort, gagal = fallback teks biasa.
-async function sendCloseCard(p) {
+async function sellClaimed(p, mint, before) {
+  const label = p.pair?.split("-")[0] || "token";
+  if (!mint) return "Fee cuma SOL, gak ada yang dijual.";
+  if (before == null) return `⚠️ ${label} gak dijual: saldo awal gagal dibaca.`;
   try {
-    const pnlUsd = Number(p.pnl_usd) || 0;
-    const png = await renderPnlCard({
-      win: pnlUsd >= 0,
-      pair: positionName(p),
-      strategy: p.strategy ? strategyLabel(p.strategy) : null,
-      pnlUsd,
-      pnlPct: Number(p.pnl_pct) || 0,
-      durationText: durationSince(p.opened_at),
-    });
-    const sign = pnlUsd >= 0 ? "+" : "-";
-    const caption =
-      `${pnlUsd >= 0 ? "🟢" : "🔴"} ${positionName(p)} — POSISI DITUTUP\n` +
-      `PnL: ${sign}$${Math.abs(pnlUsd).toFixed(2)} (${Number(p.pnl_pct) >= 0 ? "+" : ""}${(Number(p.pnl_pct) || 0).toFixed(2)}%)`;
-    const sent = await sendPhoto(png, caption);
-    return !!sent;
+    let delta = 0n;
+    // RPC can lag a slot after the claim: retry briefly.
+    for (let i = 0; i < 6 && delta === 0n; i++) {
+      delta = claimedDelta(before, await tokenRaw(mint));
+      if (delta === 0n) await new Promise((r) => setTimeout(r, 400));
+    }
+    if (delta === 0n) return `Fee ${label} 0, gak ada yang dijual.`;
+    const r = await swapToken({ input_mint: mint, output_mint: "So11111111111111111111111111111111111111112", amount: 0, amount_raw: delta.toString() });
+    if (r?.success) return `↩️ Fee ${label} → SOL (${solscanTx(r.tx)})`;
+    return `⚠️ Gagal jual fee ${label}: ${r?.error || "unknown"}`;
+  } catch (e) {
+    log("sell_error", `claim sell ${mint}: ${e.message}`);
+    return `⚠️ Gagal jual fee ${label}: ${e.message}`;
+  }
+}
+
+async function confirmExit(msg, a, sell) {
+  const p = await findPosition(a);
+  if (!p) return showPositions(msg.messageId);
+  return editHtmlWithButtons([
+    `⚠️ <b>${sell ? "EXIT & SELL" : "EXIT"} ${esc(positionName(p))}?</b>`,
+    `Value: <b>${fmtUsd(valueUsd(p))}</b> · PnL: <b>${signedUsd(pnlUsd(p))}</b> (${signedPct(p.pnl_pct)})`,
+    sell
+      ? "Remove liquidity 100% + claim fees + close, lalu jual token posisi ini ke SOL."
+      : "Remove liquidity 100% + claim fees + close. Token hasil posisi tetap di wallet.",
+  ].join("\n"), msg.messageId, [[{ text: sell ? "✅ Exit & Sell" : "✅ Exit", callback_data: `pos:${sell ? "xsg" : "xg"}:${a}` }, ...backTo(a)]]);
+}
+
+// Sell only this position's base token (not every token in the wallet).
+// Reads the raw token balance straight from RPC (one call) instead of the full wallet API.
+async function sellPositionToken(p) {
+  if (!p.base_mint) return [];
+  const mint = normalizeMint(p.base_mint);
+  const label = p.pair?.split("-")[0] || shortAddr(mint);
+  try {
+    const owner = getWallet().publicKey;
+    let raw = 0n;
+    // Right after close the RPC node can lag a slot: retry briefly instead of a fixed sleep.
+    for (let i = 0; i < 6; i++) {
+      const res = await getConnection().getTokenAccountsByOwner(owner, { mint: new PublicKey(mint) }, "confirmed");
+      raw = res.value.reduce((t, a) => t + a.account.data.readBigUInt64LE(64), 0n);
+      if (raw > 0n) break;
+      await new Promise((r) => setTimeout(r, 400));
+    }
+    if (raw <= 0n) return ["Tidak ada token posisi yang perlu dijual."];
+    const r = await swapToken({ input_mint: mint, output_mint: "So11111111111111111111111111111111111111112", amount: 0, amount_raw: raw.toString() });
+    if (r?.success) return [`↩️ ${label} → SOL (${solscanTx(r.tx)})`];
+    return [`⚠️ Gagal jual ${label}: ${r?.error || "unknown"}`];
+  } catch (e) {
+    log("sell_error", `${mint}: ${e.message}`);
+    return [`⚠️ Gagal jual ${label}: ${e.message}`];
+  }
+}
+
+/** Card data from a position snapshot. `exit` = true when the position was just closed. */
+export async function cardData(p, { exit = false, exitLabel } = {}) {
+  const pnl = pnlUsd(p);
+  const now = Math.floor(Date.now() / 1000);
+  const ageMin = Number.isFinite(Number(p.age_minutes)) ? Number(p.age_minutes) : null;
+  const opened = p.opened_at ? Math.floor(new Date(p.opened_at).getTime() / 1000) : ageMin != null ? now - ageMin * 60 : null;
+  let candles = [];
+  const strategyP = detectStrategy(p);
+  if (opened) {
+    try { candles = await fetchCandles(p.pool, opened, now); } catch (e) { log("card_warn", `candles: ${e.message}`); }
+  }
+  const strategy = await strategyP;
+  const basis = valueUsd(p) - pnl;
+  const lo = num(p.lower_bin), hi = num(p.upper_bin);
+  return {
+    win: pnl >= 0,
+    pair: positionName(p),
+    subtitle: isPro(p) ? "DLMM PRO" : null,
+    pnlUsd: pnl,
+    pnlPct: num(p.pnl_pct),
+    depositUsd: basis > 0 ? basis : null,
+    exitValueUsd: valueUsd(p),
+    feesUsd: claimedUsd(p) + feesUsd(p),
+    durationText: durationSince(p.opened_at) || (ageMin != null ? formatAge(ageMin) : null),
+    strategy: strategy ? strategyLabel(strategy) : null,
+    bins: Number.isFinite(lo) && Number.isFinite(hi) && hi >= lo ? hi - lo + 1 : null,
+    exitLabel: exitLabel || (exit ? "MANUAL EXIT" : "OPEN"),
+    candles,
+    entryTime: opened,
+    entryPrice: opened && candles.length ? priceAt(candles, opened) : null,
+    exitTime: candles.length ? now : null,
+    // Exit = the pool's own price now (on-chain), not a candle estimate.
+    exitPrice: num(p.pool_price) > 0 ? num(p.pool_price) : candles.length ? candles.at(-1).c : null,
+    rangeLow: num(p.range_price_low) > 0 ? num(p.range_price_low) : null,
+    rangeHigh: num(p.range_price_high) > 0 ? num(p.range_price_high) : null,
+    inRange: p.in_range == null ? null : p.in_range !== false,
+    closedAt: `${new Date().toISOString().replace("T", " ").slice(0, 16)} UTC`,
+  };
+}
+
+async function sendCard(p, title, opts = {}) {
+  try {
+    const pnl = pnlUsd(p);
+    const png = await renderPnlCard(await cardData(p, opts));
+    return !!(await sendPhoto(png, `${pnl >= 0 ? "🟢" : "🔴"} ${positionName(p)} — ${title}\nPnL: ${signedUsd(pnl)} (${signedPct(p.pnl_pct)})`));
   } catch (e) {
     log("card_warn", `PnL card gagal: ${e.message}`);
     return false;
   }
 }
 
-async function doExit(msg, i) {
-  const p = getPos(i);
-  if (!p) return sendMessage("Daftar kadaluarsa — buka 📊 Positions lagi.");
-  await editMessageWithButtons("⏳ Closing position…", msg.messageId, []);
-  const res = await closePosition({ position_address: p.position, pool_address: p.pool });
+async function doExit(msg, a, sell) {
+  const p = await findPosition(a);
+  if (!p) return showPositions(msg.messageId);
+  await editHtmlWithButtons("⏳ Closing position…", msg.messageId, []);
+  const res = await (isPro(p) ? closePositionPro : closePosition)({ position_address: p.position, pool_address: p.pool });
+  if (res.dry_run) return sendMessageWithButtons("🧪 DRY RUN — exit tidak dikirim.", [MENU_ROW]);
   if (!res.success) return sendMessageWithButtons(`❌ Exit gagal: ${res.error}`, [MENU_ROW]);
   removePosition(p.position);
+  removeAutoCfg(p.position);
+  forgetWatched(p.position);
   addHistory({
-    position: p.position,
-    pool: p.pool,
-    pool_name: positionName(p),
-    strategy: p.strategy || null,
-    amount_sol: p.amount_sol ?? null,
-    pnl_usd: Number(p.pnl_usd) || 0,
-    pnl_pct: Number(p.pnl_pct) || 0,
-    fees_usd: Number(p.collected_fees_usd ?? 0) + (Number(p.unclaimed_fees_usd) || 0),
-    opened_at: p.opened_at || null,
-    closed_at: new Date().toISOString(),
+    position: p.position, pool: p.pool, pool_name: positionName(p), strategy: p.strategy || null,
+    amount_sol: p.amount_sol ?? null, pnl_usd: pnlUsd(p), pnl_pct: num(p.pnl_pct),
+    fees_usd: claimedUsd(p) + feesUsd(p), opened_at: p.opened_at || null, closed_at: new Date().toISOString(),
   });
-  const cardSent = await sendCloseCard(p);
-  await sendMessage("⏳ Auto-swap token ke SOL…");
-  const sweep = await sweepToSol();
+  const autoCard = loadSettings().autoPnlCard !== false;
+  const cardPromise = autoCard
+    ? sendCard(p, "POSISI DITUTUP", { exit: true, exitLabel: sell ? "EXIT & SELL" : "MANUAL EXIT" })
+    : Promise.resolve(false);
+  let sold = [];
+  if (sell) {
+    await editHtmlWithButtons("⏳ Posisi ditutup, jual token ke SOL…", msg.messageId, []).catch(() => null);
+    sold = await sellPositionToken(p);
+  }
+  const cardSent = await cardPromise;
   resetSession();
   const txs = [...(res.claim_txs || []), ...(res.close_txs || [])].map(solscanTx).join("\n");
   return sendMessageWithButtons([
-    "✅ EXIT SELESAI",
-    cardSent ? null : `PnL: ${fmtUsd(p.pnl_usd)} (${fmtNum(p.pnl_pct, 2)}%)`,
+    sell ? "✅ EXIT & SELL SELESAI" : "✅ EXIT SELESAI",
+    cardSent ? null : `PnL: ${signedUsd(pnlUsd(p))} (${signedPct(p.pnl_pct)})`,
     `Posisi: ${shortAddr(p.position)} (${positionName(p)})${res.already_closed ? " — sudah tertutup on-chain" : ""}`,
     txs ? `Tx:\n${txs}` : null,
-    sweep.length ? sweep.join("\n") : "Tidak ada token yang perlu di-swap.",
-  ].filter(Boolean).join("\n"), [MENU_ROW]);
+    ...sold,
+  ].filter(Boolean).join("\n"), [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
+}
+
+async function onCard(msg, a) {
+  const p = await findPosition(a);
+  if (!p) return showPositions(msg.messageId);
+  if (!(await sendCard(p, "PnL"))) await sendMessage("⚠️ Card gagal dibuat.");
+  return null;
+}
+
+async function onPrivate(msg, a) {
+  const s = getSession();
+  s.data.privateMode = !s.data.privateMode;
+  return showDetail(msg, a);
+}
+
+function onSoon(msg, key) {
+  return { toast: `🚧 ${SOON[key] || "Fitur ini"} belum tersedia` };
 }
 
 export function registerPositionsFlow({ commandHandlers, callbackHandlers }) {
   commandHandlers["/positions"] = () => showPositions();
   callbackHandlers.push(
     { prefix: "pos", fn: (msg) => showPositions(msg.messageId) },
-    { prefix: "pos:claim", fn: confirmClaim },
-    { prefix: "pos:claim:go", fn: doClaim },
-    { prefix: "pos:exit", fn: confirmExit },
-    { prefix: "pos:exit:go", fn: doExit },
+    { prefix: "pos:v", fn: (msg, a) => showDetail(msg, a) },
+    { prefix: "pos:r", fn: (msg, a) => showDetail(msg, a, true) },
+    { prefix: "pos:c", fn: confirmClaim },
+    { prefix: "pos:cg", fn: (msg, a) => doClaim(msg, a, false) },
+    { prefix: "pos:cs", fn: (msg, a) => doClaim(msg, a, true) },
+    { prefix: "pos:x", fn: (msg, a) => confirmExit(msg, a, false) },
+    { prefix: "pos:xg", fn: (msg, a) => doExit(msg, a, false) },
+    { prefix: "pos:xs", fn: (msg, a) => confirmExit(msg, a, true) },
+    { prefix: "pos:xsg", fn: (msg, a) => doExit(msg, a, true) },
+    { prefix: "pos:card", fn: onCard },
+    { prefix: "pos:priv", fn: onPrivate },
+    { prefix: "pos:soon", fn: onSoon, answersCallback: true },
   );
 }

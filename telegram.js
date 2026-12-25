@@ -172,6 +172,42 @@ export async function sendPhoto(pngBuffer, caption = "") {
   }
 }
 
+// Persistent keyboard under the chat input (Telegram reply keyboard).
+export const HOME_LABEL = "🏠 Home";
+export const POSITIONS_LABEL = "📊 Positions";
+export const REPLY_KEYBOARD = {
+  keyboard: [[{ text: HOME_LABEL }, { text: POSITIONS_LABEL }]],
+  resize_keyboard: true,
+  is_persistent: true,
+};
+
+export async function sendHtmlWithReplyKeyboard(html) {
+  if (!TOKEN || !chatId) return;
+  return postTelegram("sendMessage", { text: String(html).slice(0, 4096), parse_mode: "HTML", reply_markup: REPLY_KEYBOARD });
+}
+
+export async function sendHtmlWithButtons(html, inlineKeyboard) {
+  if (!TOKEN || !chatId) return;
+  return postTelegram("sendMessage", {
+    text: String(html).slice(0, 4096), parse_mode: "HTML",
+    reply_markup: { inline_keyboard: inlineKeyboard },
+  });
+}
+
+export async function editHtmlWithButtons(html, messageId, inlineKeyboard) {
+  if (!TOKEN || !chatId || !messageId) return null;
+  _lastEdits.delete(`${messageId}_btn`);
+  return postTelegram("editMessageText", {
+    message_id: messageId, text: String(html).slice(0, 4096), parse_mode: "HTML",
+    reply_markup: { inline_keyboard: inlineKeyboard },
+  });
+}
+
+export async function deleteMessage(messageId) {
+  if (!TOKEN || !chatId || !messageId) return null;
+  return postTelegram("deleteMessage", { message_id: messageId });
+}
+
 export async function answerCallbackQuery(callbackQueryId, text = "") {
   if (!TOKEN || !callbackQueryId) return null;
   return postTelegramRaw("answerCallbackQuery", {
@@ -210,6 +246,17 @@ async function poll(onMessage) {
           continue;
         }
         const msg = update.message;
+        // Photos are accepted only while a prompt asks for one (e.g. card background).
+        if (msg?.photo?.length && !msg.text) {
+          if (!isAuthorizedIncomingMessage(msg)) continue;
+          await onMessage({ ...msg, text: "", photoFileId: msg.photo.at(-1).file_id });
+          continue;
+        }
+        if (msg?.document && /^image\//.test(msg.document.mime_type || "") && !msg.text) {
+          if (!isAuthorizedIncomingMessage(msg)) continue;
+          await onMessage({ ...msg, text: "", photoFileId: msg.document.file_id });
+          continue;
+        }
         if (!msg?.text) continue;
         if (!isAuthorizedIncomingMessage(msg)) continue;
         await onMessage(msg);
@@ -232,4 +279,16 @@ export function startPolling(onMessage) {
 
 export function stopPolling() {
   _polling = false;
+}
+
+/** Download a file sent to the bot (max 10 MB). */
+export async function downloadTelegramFile(fileId) {
+  if (!BASE) throw new Error("Telegram not configured");
+  const meta = await fetch(`${BASE}/getFile?file_id=${encodeURIComponent(fileId)}`).then((r) => r.json());
+  const fp = meta?.result?.file_path;
+  if (!fp) throw new Error("File tidak bisa diambil dari Telegram");
+  if (meta.result.file_size > 10 * 1024 * 1024) throw new Error("Gambar maksimal 10 MB");
+  const res = await fetch(`https://api.telegram.org/file/bot${TOKEN}/${fp}`);
+  if (!res.ok) throw new Error(`Download gagal: ${res.status}`);
+  return Buffer.from(await res.arrayBuffer());
 }

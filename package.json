@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@meteora-ag/dlmm": "1.9.4",
+    "@meteora-ag/dlmm-pro-sdk": "^0.2.0",
     "@napi-rs/canvas": "^1.0.2",
     "@solana/web3.js": "^1.95.0",
     "bn.js": "^5.2.1",

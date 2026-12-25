@@ -8,21 +8,18 @@ import {
 import bs58 from "bs58";
 import { log } from "../logger.js";
 import { config } from "../config.js";
+import { getConnection as getActiveConnection, heliusKeys } from "../rpcs.js";
+import { getActiveKeypair, onWalletChange } from "../wallets.js";
 
 let _connection = null;
 let _wallet = null;
 
 export function getConnection() {
-  if (!_connection) _connection = new Connection(process.env.RPC_URL, "confirmed");
-  return _connection;
+  return getActiveConnection();
 }
 
 export function getWallet() {
-  if (!_wallet) {
-    if (!process.env.WALLET_PRIVATE_KEY) throw new Error("WALLET_PRIVATE_KEY not set");
-    _wallet = Keypair.fromSecretKey(bs58.decode(process.env.WALLET_PRIVATE_KEY));
-  }
-  return _wallet;
+  return getActiveKeypair();
 }
 
 const JUPITER_PRICE_API = "https://api.jup.ag/price/v3";
@@ -52,6 +49,24 @@ function getJupiterReferralParams() {
   return { referralAccount, referralFee: Math.round(referralFee) };
 }
 
+/** SOL/USD from Jupiter Price v3; keyless lite endpoint when no Jupiter key is set. 0 on failure. */
+export async function getSolPriceUsd() {
+  const key = getJupiterApiKey();
+  const base = key ? JUPITER_PRICE_API : "https://lite-api.jup.ag/price/v3";
+  try {
+    const res = await fetch(`${base}?ids=${config.tokens.SOL}`, {
+      headers: key ? { "x-api-key": key } : {},
+      signal: AbortSignal.timeout(6000),
+    });
+    if (!res.ok) return 0;
+    const j = await res.json();
+    const p = Number(j?.[config.tokens.SOL]?.usdPrice);
+    return Number.isFinite(p) ? p : 0;
+  } catch {
+    return 0;
+  }
+}
+
 // ─── Helius 429 protection: cache + retry + fallback ──────────────────────
 const _balanceCache = {
   data: null,           // cached result
@@ -59,12 +74,14 @@ const _balanceCache = {
   fetchPromise: null,   // in-flight dedup
 };
 const BALANCE_CACHE_TTL_MS = 30_000; // 30s
+// Switching wallets must never show the previous wallet's cached balance.
+onWalletChange(() => { _balanceCache.data = null; _balanceCache.until = 0; });
 
 const RETRY_MAX = 3;
 const RETRY_BASE_MS = 1000;
 const RETRY_MAX_MS = 30000;
 
-async function fetchWithRetry(url, attempt = 1) {
+async function fetchWithRetry(url, startAttempt = 1, attempt = startAttempt) {
   try {
     const res = await fetch(url);
     if (res.ok) return res;
@@ -78,7 +95,7 @@ async function fetchWithRetry(url, attempt = 1) {
       if (attempt <= RETRY_MAX) {
         log("wallet_retry", `Helius 429 — waiting ${waitMs}ms (attempt ${attempt}/${RETRY_MAX})`);
         await new Promise(r => setTimeout(r, waitMs));
-        return fetchWithRetry(url, attempt + 1);
+        return fetchWithRetry(url, startAttempt, attempt + 1);
       }
     }
 
@@ -88,7 +105,7 @@ async function fetchWithRetry(url, attempt = 1) {
       const waitMs = Math.min(RETRY_BASE_MS * Math.pow(2, attempt - 1), RETRY_MAX_MS);
       log("wallet_retry", `Helius network error — waiting ${waitMs}ms (attempt ${attempt}/${RETRY_MAX})`);
       await new Promise(r => setTimeout(r, waitMs));
-      return fetchWithRetry(url, attempt + 1);
+      return fetchWithRetry(url, startAttempt, attempt + 1);
     }
     throw error;
   }
@@ -108,25 +125,34 @@ export async function getWalletBalances(opts = {}) {
     return { wallet: null, sol: 0, sol_price: 0, sol_usd: 0, usdc: 0, tokens: [], total_usd: 0, error: "Wallet not configured" };
   }
 
-  const HELIUS_KEY = process.env.HELIUS_API_KEY;
-  if (!HELIUS_KEY) {
-    log("wallet_error", "HELIUS_API_KEY not set in .env");
-    return { wallet: walletAddress, sol: 0, sol_price: 0, sol_usd: 0, usdc: 0, tokens: [], total_usd: 0, error: "Helius API key missing" };
-  }
+  // Helius keys come from the RPC pool (helius-rpc.com URLs) or HELIUS_API_KEY, rotated.
+  // With no key at all, balances are read straight from the RPC pool instead of showing 0.
+  const keys = heliusKeys();
 
   // ── Cache: return fresh cached value ─────────────────────────────────
-  if (!_forceFresh && _balanceCache.data && Date.now() < _balanceCache.until) {
+  if (!_forceFresh && _balanceCache.data?.wallet === walletAddress && Date.now() < _balanceCache.until) {
     return _balanceCache.data;
   }
   // ── Dedup: wait for in-flight fetch instead of hammering Helius ─────
-  if (_balanceCache.fetchPromise) {
+  if (_balanceCache.fetchPromise && _balanceCache.fetchWallet === walletAddress) {
     return await _balanceCache.fetchPromise;
   }
+  _balanceCache.fetchWallet = walletAddress;
 
   _balanceCache.fetchPromise = (async () => {
     try {
-      const url = `https://api.helius.xyz/v1/wallet/${walletAddress}/balances?api-key=${HELIUS_KEY}`;
-      const res = await fetchWithRetry(url);
+      if (!keys.length) throw new Error("no Helius key in RPC pool");
+      let res = null;
+      let lastErr = null;
+      for (const key of keys) {
+        try {
+          res = await fetchWithRetry(`https://api.helius.xyz/v1/wallet/${walletAddress}/balances?api-key=${key}`, keys.length > 1 ? RETRY_MAX : 1);
+          break;
+        } catch (e) {
+          lastErr = e; // try the next key
+        }
+      }
+      if (!res) throw lastErr;
       const data = await res.json();
       const balances = data.balances || [];
 
@@ -156,7 +182,7 @@ export async function getWalletBalances(opts = {}) {
         tokens: enrichedTokens,
         total_usd: Math.round((data.totalUsdValue || 0) * 100) / 100,
       };
-      _balanceCache.data = result;
+      if (_balanceCache.fetchWallet === walletAddress) _balanceCache.data = result;
       _balanceCache.until = Date.now() + BALANCE_CACHE_TTL_MS;
       _balanceCache.fetchPromise = null;
       return result;
@@ -172,14 +198,16 @@ export async function getWalletBalances(opts = {}) {
         const tokenAccounts = await connection.getParsedTokenAccountsByOwner(pubkey, { mint: usdcMint });
         const usdcAmount = tokenAccounts.value[0]?.account?.data?.parsed?.info?.tokenAmount?.uiAmount ?? 0;
         const usdc = Math.round(usdcAmount * 100) / 100;
+        const solPrice = await getSolPriceUsd();
+        const solUsd = Math.round(sol * solPrice * 100) / 100;
         const fallbackResult = {
           wallet: walletAddress,
           sol,
-          sol_price: 0,
-          sol_usd: 0,
+          sol_price: Math.round(solPrice * 100) / 100,
+          sol_usd: solUsd,
           usdc,
           tokens: [],
-          total_usd: 0,
+          total_usd: Math.round((solUsd + usdc) * 100) / 100,
           _fallback_rpc: true,
         };
         // NOTE: fallback is NOT cached so a retry can immediately re-try Helius
@@ -220,10 +248,18 @@ export function normalizeMint(mint) {
   return mint;
 }
 
+const ORDER_STALE_RETRIES = 6;      // ~5s total
+const ORDER_STALE_DELAY_MS = 1000;
+/** Jupiter "not enough balance" answers that are only its RPC lagging behind ours. */
+export function isStaleBalanceError(err) {
+  return /insufficient (funds|balance)|not enough (balance|funds)/i.test(String(err || ""));
+}
+
 export async function swapToken({
   input_mint,
   output_mint,
   amount,
+  amount_raw, // optional: exact smallest-unit amount (skips the decimals lookup)
 }) {
   input_mint  = normalizeMint(input_mint);
   output_mint = normalizeMint(output_mint);
@@ -237,17 +273,22 @@ export async function swapToken({
   }
 
   try {
-    log("swap", `${amount} of ${input_mint} → ${output_mint}`);
+    log("swap", `${amount_raw != null ? `${amount_raw} (raw)` : amount} of ${input_mint} → ${output_mint}`);
     const wallet = getWallet();
     const connection = getConnection();
 
     // ─── Convert to smallest unit ──────────────────────────────
-    let decimals = 9; // SOL default
-    if (input_mint !== config.tokens.SOL) {
-      const mintInfo = await connection.getParsedAccountInfo(new PublicKey(input_mint));
-      decimals = mintInfo.value?.data?.parsed?.info?.decimals ?? 9;
+    let amountStr;
+    if (amount_raw != null) {
+      amountStr = String(amount_raw);
+    } else {
+      let decimals = 9; // SOL default
+      if (input_mint !== config.tokens.SOL) {
+        const mintInfo = await connection.getParsedAccountInfo(new PublicKey(input_mint));
+        decimals = mintInfo.value?.data?.parsed?.info?.decimals ?? 9;
+      }
+      amountStr = Math.floor(amount * Math.pow(10, decimals)).toString();
     }
-    const amountStr = Math.floor(amount * Math.pow(10, decimals)).toString();
 
     // ─── Get Swap V2 order (unsigned tx + requestId) ───────────
     const search = new URLSearchParams({
@@ -264,17 +305,25 @@ export async function swapToken({
     const orderUrl = `${JUPITER_SWAP_V2_API}/order?${search.toString()}`;
     const jupiterApiKey = getJupiterApiKey();
 
-    const orderRes = await fetch(orderUrl, {
-      headers: jupiterApiKey ? { "x-api-key": jupiterApiKey } : {},
-    });
-    if (!orderRes.ok) {
-      const body = await orderRes.text();
-      throw new Error(`Swap V2 order failed: ${orderRes.status} ${body}`);
-    }
-
-    const order = await orderRes.json();
-    if (order.errorCode || order.errorMessage) {
-      throw new Error(`Swap V2 order error: ${order.errorMessage || order.errorCode}`);
+    // Right after a claim/close, Jupiter's own RPC can be a few slots behind ours and
+    // answer "Insufficient funds" for tokens that already landed. Retry that case only.
+    let order;
+    for (let attempt = 1; ; attempt++) {
+      const orderRes = await fetch(orderUrl, {
+        headers: jupiterApiKey ? { "x-api-key": jupiterApiKey } : {},
+      });
+      if (!orderRes.ok) {
+        const body = await orderRes.text();
+        throw new Error(`Swap V2 order failed: ${orderRes.status} ${body}`);
+      }
+      order = await orderRes.json();
+      const err = order.errorMessage || order.errorCode;
+      if (!err) break;
+      if (!isStaleBalanceError(err) || attempt >= ORDER_STALE_RETRIES) {
+        throw new Error(`Swap V2 order error: ${err}`);
+      }
+      log("swap", `order: ${err} (Jupiter RPC lag), retry ${attempt}/${ORDER_STALE_RETRIES - 1}`);
+      await new Promise((r) => setTimeout(r, ORDER_STALE_DELAY_MS));
     }
 
     const { transaction: unsignedTx, requestId } = order;

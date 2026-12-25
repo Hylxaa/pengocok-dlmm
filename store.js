@@ -5,8 +5,16 @@ import { fileURLToPath } from "node:url";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const DIR = process.env.STORE_DIR || __dirname;
 const SETTINGS_PATH = () => path.join(DIR, "settings.json");
-const POSITIONS_PATH = () => path.join(DIR, "positions.json");
-const HISTORY_PATH = () => path.join(DIR, "history.json");
+// Positions and history are kept per wallet (settings stay global).
+// Before any wallet exists the legacy single-file paths are used.
+let walletScope = () => null;
+export function setWalletScope(fn) { walletScope = fn; }
+const scoped = (name) => {
+  const w = walletScope();
+  return path.join(DIR, w ? `${name}.${w}.json` : `${name}.json`);
+};
+const POSITIONS_PATH = () => scoped("positions");
+const HISTORY_PATH = () => scoped("history");
 
 const DEFAULT_SETTINGS = {
   amountPresets: [1, 2, 4],
@@ -15,6 +23,7 @@ const DEFAULT_SETTINGS = {
     { down: 40, up: 0 },
     { down: 50, up: 0 },
   ],
+  autoPnlCard: true, // send the PnL image automatically when a position is closed
 };
 
 function readJson(file, fallback) {
@@ -27,7 +36,7 @@ function readJson(file, fallback) {
 
 function writeJsonAtomic(file, data) {
   const tmp = `${file}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(data, null, 2));
+  fs.writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
   fs.renameSync(tmp, file);
 }
 
