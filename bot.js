@@ -8,6 +8,7 @@ import {
 import { getSession, resetSession } from "./bot/session.js";
 import { getWalletBalances } from "./engine/wallet.js";
 import { getActiveBin } from "./engine/dlmm.js";
+import { getActiveColumnPro } from "./engine/dlmmPro.js";
 import { loadPositions, setAlerted } from "./store.js";
 import { fmtNum, fmtUsd, shortAddr } from "./bot/format.js";
 import { registerDeployFlow, looksLikeMint, handleMintPaste } from "./bot/deploy.js";
@@ -81,7 +82,11 @@ export const commandHandlers = {
 };
 
 export const callbackHandlers = [
-  { prefix: "menu", fn: (msg) => mainMenu(msg.messageId) },
+  { prefix: "menu", fn: async (msg) => {
+    // A photo (pool card) cannot be edited into text: drop it and send the menu fresh.
+    if (msg.isPhoto) { await deleteMessage(msg.messageId).catch(() => null); return mainMenu(); }
+    return mainMenu(msg.messageId);
+  } },
   { prefix: "bal", fn: (msg) => showBalance(msg.messageId) },
   { prefix: "cancel", fn: async (msg) => { resetSession(); return mainMenu(msg.messageId); } },
 ];
@@ -172,8 +177,10 @@ const ALERT_INTERVAL_MS = 120_000;
 async function checkOutOfRange() {
   for (const p of loadPositions()) {
     try {
-      const ab = await getActiveBin({ pool_address: p.pool });
-      const out = ab.binId < p.min_bin || ab.binId > p.max_bin;
+      // Pro positions store tick columns as min/max_bin; the active column comes from the Pro pool.
+      const ab = p.kind === "pro" ? await getActiveColumnPro({ pool_address: p.pool }) : await getActiveBin({ pool_address: p.pool });
+      // A fresh single-sided Pro deploy ends right under the active column: that column still counts as in range.
+      const out = ab.binId < p.min_bin || ab.binId > p.max_bin + (p.kind === "pro" ? 1 : 0);
       if (out && !p.alerted) {
         setAlerted(p.position, true);
         await sendMessage(

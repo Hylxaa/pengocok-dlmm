@@ -1,6 +1,7 @@
 import { sendMessage, sendMessageWithButtons, editMessageWithButtons, sendPhoto, downloadTelegramFile, deleteMessage } from "../telegram.js";
 import { loadSettings, saveSettings } from "../store.js";
 import { getSession } from "./session.js";
+import { MAX_PRESETS, parseAmountPresets, parseRangePresets, rangePresetLabel } from "./presets.js";
 import { customBackgroundPath, saveCustomBackground, resetCustomBackground, renderPnlCard } from "./pnl-card.js";
 
 const MENU_ROW = [{ text: "⬅️ Menu", callback_data: "menu" }];
@@ -10,7 +11,7 @@ function settingsText() {
   return [
     "⚙️ Settings",
     `Amount presets: ${s.amountPresets.join(", ")} SOL`,
-    `Range presets: ${s.rangePresets.map((r) => `-${r.down}%/+${r.up}%`).join(", ")}`,
+    `Range presets: ${s.rangePresets.map(rangePresetLabel).join(", ")}`,
     `Card background: Win ${customBackgroundPath("win") ? "custom" : "default"} · Lose ${customBackgroundPath("lose") ? "custom" : "default"}`,
     `Auto PnL card saat exit: ${s.autoPnlCard !== false ? "ON" : "OFF"}`,
   ].join("\n");
@@ -111,35 +112,29 @@ async function showSettings(messageId = null) {
   return sendMessageWithButtons(settingsText(), settingsButtons());
 }
 
+// Same parsers as the deploy panel's ⚙️ Preset screen, so both editors accept the same input.
 async function editAmounts() {
   getSession().awaitingText = async (text) => {
-    const nums = text.trim().split(/\s+/).map((x) => Number(x.replace(",", ".")));
-    if (!nums.length || nums.some((n) => !Number.isFinite(n) || n <= 0)) {
-      return sendMessageWithButtons("Input tidak valid — tidak ada yang diubah.", [MENU_ROW]);
-    }
+    const v = parseAmountPresets(text);
+    if (!v) return sendMessageWithButtons("Input tidak valid, tidak ada yang diubah.", [MENU_ROW]);
     const s = loadSettings();
-    s.amountPresets = nums.slice(0, 4);
+    s.amountPresets = v;
     saveSettings(s);
     return showSettings();
   };
-  return sendMessage("Ketik preset amount baru, angka SOL dipisah spasi (maks 4), mis: 0.5 1 2");
+  return sendMessage(`Ketik preset amount baru, angka SOL dipisah spasi (maks ${MAX_PRESETS}), mis: 0.5 1 2`);
 }
 
 async function editRanges() {
   getSession().awaitingText = async (text) => {
-    const pairs = text.trim().split(/\s+/).map((p) => {
-      const m = p.match(/^(\d+(?:\.\d+)?)\/(\d+(?:\.\d+)?)$/);
-      return m ? { down: Number(m[1]), up: Number(m[2]) } : null;
-    });
-    if (!pairs.length || pairs.some((p) => !p || p.down <= 0 || p.down >= 100)) {
-      return sendMessageWithButtons("Input tidak valid — tidak ada yang diubah.", [MENU_ROW]);
-    }
+    const v = parseRangePresets(text);
+    if (!v) return sendMessageWithButtons("Input tidak valid, tidak ada yang diubah.", [MENU_ROW]);
     const s = loadSettings();
-    s.rangePresets = pairs.slice(0, 4);
+    s.rangePresets = v;
     saveSettings(s);
     return showSettings();
   };
-  return sendMessage("Ketik preset range baru, format down/up dipisah spasi (maks 4), mis: 5/3 10/3 20/3");
+  return sendMessage(`Ketik preset range baru (persen di bawah harga), dipisah spasi (maks ${MAX_PRESETS}), mis: -30% -50% -70%\nMau tambah di atas harga: -30%+5`);
 }
 
 export function registerSettingsFlow({ commandHandlers, callbackHandlers }) {

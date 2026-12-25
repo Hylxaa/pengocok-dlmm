@@ -122,3 +122,25 @@ test("Helius keys are taken from helius-rpc.com RPCs in the pool, rotated, dedup
     process.env.STORE_DIR = prev;
   }
 });
+
+test("pinned fetch keeps one RPC for a whole operation and fails over only on error", async () => {
+  assert.ok(r.poolUrls().length >= 2);
+  const hits = [];
+  let fail = null;
+  const fake = async (url) => { hits.push(url); return new Response("{}", { status: url === fail ? 429 : 200 }); };
+  const pinned = r.makePinnedFetch(fake);
+  for (let i = 0; i < 5; i++) await pinned(null, {});
+  assert.equal(new Set(hits).size, 1, "same RPC for every call");
+  fail = hits[0];
+  hits.length = 0;
+  await pinned(null, {});
+  await pinned(null, {});
+  assert.equal(hits[0], fail);
+  assert.notEqual(hits[1], fail, "moved to another RPC after 429");
+  assert.equal(hits[2], hits[1], "and sticks to it");
+});
+
+test("pinned connection: websocket endpoint = the pinned HTTP RPC", () => {
+  const c = r.getPinnedConnection();
+  assert.ok(r.poolUrls().includes(c.rpcEndpoint));
+});

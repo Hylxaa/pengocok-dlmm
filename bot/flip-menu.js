@@ -8,9 +8,11 @@ import { findPosition, updatedAt } from "./positions.js";
 import { solscanTx } from "./format.js";
 import { log } from "../logger.js";
 
-const STRATS = { sp: "spot", cv: "curve", ba: "bid_ask" };
-const STRAT_CODE = { spot: "sp", curve: "cv", bid_ask: "ba" };
-const STRAT_LABEL = { spot: "Spot", curve: "Curve", bid_ask: "Bid-Ask" };
+const STRATS = { sp: "spot", cv: "curve", ba: "bid_ask", wv: "wave" };
+const STRAT_CODE = { spot: "sp", curve: "cv", bid_ask: "ba", wave: "wv" };
+const STRAT_LABEL = { spot: "Spot", curve: "Curve", bid_ask: "Bid-Ask", wave: "Wave" };
+/** Wave exists only on DLMM Pro (Meteora web: spot, curve, bidAsk, wave). */
+const stratList = (kind) => (kind === "pro" ? ["spot", "curve", "bid_ask", "wave"] : ["spot", "curve", "bid_ask"]);
 const SIDE = { t: "token", s: "sol" };
 const SIDE_CODE = { token: "t", sol: "s" };
 const HEAVY = "━━━━━━━━━━━━━━━━━━━━";
@@ -54,16 +56,12 @@ const showMore = async (msg, addr) => {
 
 // ─── Manual: pick strategy → confirm → run ───────────────────────
 
-export function strategyView(side, addr) {
+export function strategyView(side, addr, kind = "dlmm") {
   const s = SIDE_CODE[side];
   return {
     text: `<b>Withdraw &amp; Add (${side === "token" ? "TOKEN" : "SOL"})</b> · choose a strategy`,
     rows: [
-      [
-        { text: "Spot", callback_data: `flip:c:${s}:sp:${addr}` },
-        { text: "Curve", callback_data: `flip:c:${s}:cv:${addr}` },
-        { text: "Bid-Ask", callback_data: `flip:c:${s}:ba:${addr}` },
-      ],
+      stratList(kind).map((k) => ({ text: STRAT_LABEL[k], callback_data: `flip:c:${s}:${STRAT_CODE[k]}:${addr}` })),
       [{ text: "Back", callback_data: `flip:m:${addr}` }],
     ],
   };
@@ -151,7 +149,7 @@ async function runManual(msg, arg) {
 
 // ─── Auto ────────────────────────────────────────────────────────
 
-export function autoView(addr, cfg = getAutoCfg(addr)) {
+export function autoView(addr, cfg = getAutoCfg(addr), kind = cfg.kind) {
   const tick = (on, label) => (on ? `✓ ${label}` : label);
   const lines = [
     "<b>Auto Withdraw &amp; Add</b>",
@@ -173,7 +171,7 @@ export function autoView(addr, cfg = getAutoCfg(addr)) {
     text: lines.join("\n"),
     rows: [
       ["token", "sol", "both"].map((a) => ({ text: tick(cfg.asset === a, a === "token" ? "Token" : a === "sol" ? "SOL" : "Both"), callback_data: `fa:a:${a}:${addr}` })),
-      ["spot", "curve", "bid_ask"].map((s) => ({ text: tick(cfg.strategy === s, STRAT_LABEL[s]), callback_data: `fa:s:${STRAT_CODE[s]}:${addr}` })),
+      stratList(kind).map((s) => ({ text: tick(cfg.strategy === s, STRAT_LABEL[s]), callback_data: `fa:s:${STRAT_CODE[s]}:${addr}` })),
       [{ text: `Bin movement · ${cfg.binMove}`, callback_data: `fa:b:${addr}` }],
       [{ text: cfg.enabled ? "Disable" : "Enable", callback_data: `fa:${cfg.enabled ? "off" : "on"}:${addr}` }],
       [{ text: "‹ Back to More", callback_data: `flip:m:${addr}` }],
@@ -181,8 +179,11 @@ export function autoView(addr, cfg = getAutoCfg(addr)) {
   };
 }
 
-const showAuto = (msg, addr) => {
-  const v = autoView(addr);
+const showAuto = async (msg, addr) => {
+  // kind is stored only once Auto is enabled; look it up so Pro shows Wave before that too.
+  const cfg = getAutoCfg(addr);
+  const kind = cfg.kind || (await findPosition(addr).catch(() => null))?.kind;
+  const v = autoView(addr, cfg, kind);
   return editHtmlWithButtons(v.text, msg.messageId, v.rows);
 };
 
@@ -335,7 +336,15 @@ export function startAutoFlipLoop(intervalMs = 30_000) {
 export function registerFlipFlow({ callbackHandlers }) {
   callbackHandlers.push(
     { prefix: "flip:m", fn: showMore },
-    { prefix: "flip:p", fn: (msg, arg) => { const { codes: [s], addr } = splitArg(arg); const v = strategyView(SIDE[s], addr); return editHtmlWithButtons(v.text, msg.messageId, v.rows); } },
+    {
+      prefix: "flip:p",
+      fn: async (msg, arg) => {
+        const { codes: [s], addr } = splitArg(arg);
+        const p = await findPosition(addr).catch(() => null);
+        const v = strategyView(SIDE[s], addr, p?.kind);
+        return editHtmlWithButtons(v.text, msg.messageId, v.rows);
+      },
+    },
     { prefix: "flip:c", fn: showConfirm },
     { prefix: "flip:g", fn: runManual },
     { prefix: "fa:v", fn: showAuto },

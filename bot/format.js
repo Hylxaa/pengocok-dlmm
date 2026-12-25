@@ -19,5 +19,5 @@ export function fmtUsd(n) {
 export const solscanTx = (sig) => `https://solscan.io/tx/${sig}`;
 export const solscanAccount = (addr) => `https://solscan.io/account/${addr}`;
 
-const STRATEGY_LABELS = { spot: "Spot", bid_ask: "Bid-Ask", curve: "Curve" };
+const STRATEGY_LABELS = { spot: "Spot", bid_ask: "Bid-Ask", curve: "Curve", wave: "Wave" };
 export const strategyLabel = (s) => STRATEGY_LABELS[s] || s;

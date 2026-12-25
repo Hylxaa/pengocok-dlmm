@@ -126,3 +126,11 @@ test("auto runner: wallet removed from the bot means no action", async () => {
   await menu.runAutoFlips({ notify: async () => {}, keypairFor: () => null, activeBinOf: async () => ({ binId: -600 }), flip: async () => { called = true; return {}; } });
   assert.equal(called, false);
 });
+
+test("Pro flip menus offer Wave, classic DLMM does not", () => {
+  assert.deepEqual(menu.strategyView("sol", A, "pro").rows[0].map((b) => b.text), ["Spot", "Curve", "Bid-Ask", "Wave"]);
+  assert.deepEqual(menu.strategyView("sol", A, "dlmm").rows[0].map((b) => b.text), ["Spot", "Curve", "Bid-Ask"]);
+  const pro = menu.autoView(A, { asset: "token", strategy: "wave", binMove: 10, enabled: false }, "pro");
+  assert.deepEqual(pro.rows[1].map((b) => b.text), ["Spot", "Curve", "Bid-Ask", "✓ Wave"]);
+  for (const b of pro.rows.flat()) assert.ok(Buffer.byteLength(b.callback_data) <= 64, b.callback_data);
+});

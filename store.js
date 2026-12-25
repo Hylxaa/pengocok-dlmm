@@ -24,6 +24,7 @@ const DEFAULT_SETTINGS = {
     { down: 50, up: 0 },
   ],
   autoPnlCard: true, // send the PnL image automatically when a position is closed
+  binPresets: [20, 40, 69], // range presets in bins below the price (deploy panel)
 };
 
 function readJson(file, fallback) {

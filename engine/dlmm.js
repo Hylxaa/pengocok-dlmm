@@ -11,7 +11,7 @@ import bs58 from "bs58";
 import { config, MIN_SAFE_BINS_BELOW } from "../config.js";
 import { log } from "../logger.js";
 import { normalizeMint } from "./wallet.js";
-import { getConnection as getActiveConnection } from "../rpcs.js";
+import { getConnection as getActiveConnection, getPinnedConnection } from "../rpcs.js";
 import { getActiveKeypair } from "../wallets.js";
 
 // ─── Lazy SDK loader ───────────────────────────────────────────
@@ -144,6 +144,60 @@ async function getPool(poolAddress) {
   return poolCache.get(key);
 }
 
+/**
+ * Pool bound to one pinned RPC, for write operations: building, simulating and confirming
+ * every tx of the operation on the same RPC (rotating mid-deploy made the add-liquidity tx
+ * simulate on an RPC that had not seen the just-created position: 0xbbf).
+ */
+async function poolOn(conn, poolAddress) {
+  const { DLMM } = await getDLMM();
+  return DLMM.create(conn, new PublicKey(poolAddress));
+}
+
+/** True when a tx failed only because the RPC node has not seen a just-created account yet. */
+export function isNotVisibleYet(e) {
+  const t = `${e?.message || ""} ${(e?.logs || e?.transactionLogs || []).join(" ")}`;
+  return /AccountOwnedByWrongProgram|0xbbf|AccountNotInitialized|0xbc4|Minimum context slot|-32016/.test(t);
+}
+
+/**
+ * sendAndConfirm with retries on "account not visible yet": Helius load-balances one URL over
+ * several nodes, so the preflight simulation can land on a node a few slots behind the one
+ * that confirmed the create tx. The failed attempt never reaches the chain (preflight only).
+ */
+export async function sendRetryVisible(conn, tx, signers, { tries = 6, delayMs = 1500, minContextSlot, send = sendAndConfirmTransaction } = {}) {
+  // minContextSlot: a node that has not reached the create tx's slot refuses the preflight
+  // (-32016, retried) instead of simulating against stale state.
+  const opts = { commitment: "confirmed", ...(minContextSlot ? { minContextSlot } : {}) };
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await send(conn, tx, signers, opts);
+    } catch (e) {
+      if (attempt >= tries || !isNotVisibleYet(e)) throw e;
+      log("deploy", `account not visible on RPC node yet, retry ${attempt}/${tries - 1}`);
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  }
+}
+
+/** Slot a confirmed signature landed in (0 when unknown). */
+export async function slotOf(conn, sig) {
+  const st = await conn.getSignatureStatus(sig).catch(() => null);
+  return st?.value?.slot ?? 0;
+}
+
+/** Wait until `pubkey` is owned by `programId` (just-created account visible on this RPC). */
+export async function waitForOwner(conn, pubkey, programId, { timeoutMs = 20000, delayMs = 500 } = {}) {
+  const want = programId.toBase58();
+  const end = Date.now() + timeoutMs;
+  while (Date.now() < end) {
+    const info = await conn.getAccountInfo(pubkey, "confirmed").catch(() => null);
+    if (info?.owner?.toBase58() === want) return true;
+    await new Promise((r) => setTimeout(r, delayMs));
+  }
+  return false;
+}
+
 // unref: jangan tahan process hidup hanya demi pembersihan cache (smoke/test scripts)
 setInterval(() => poolCache.clear(), 5 * 60 * 1000).unref();
 
@@ -180,7 +234,8 @@ export async function deployPosition({
   let activeBinsAbove = bins_above ?? 0;
 
   const { StrategyType, getBinIdFromPrice, getPriceOfBinByBinId } = await getDLMM();
-  const pool = await getPool(pool_address);
+  const conn = getPinnedConnection(); // one RPC for create + add
+  const pool = await poolOn(conn, pool_address);
   const baseMint = pool.lbPair.tokenXMint.toString();
   const activeBin = await pool.getActiveBin();
   const actualBinStep = pool.lbPair.binStep;
@@ -338,31 +393,60 @@ export async function deployPosition({
       const createTxArray = Array.isArray(createTxs) ? createTxs : [createTxs];
       for (let i = 0; i < createTxArray.length; i++) {
         const signers = i === 0 ? [wallet, newPosition] : [wallet];
-        const txHash = await sendAndConfirmTransaction(getConnection(), createTxArray[i], signers);
+        let txHash;
+        try {
+          txHash = await sendAndConfirmTransaction(conn, createTxArray[i], signers);
+        } catch (e) {
+          if (i > 0 || !/Simulation failed|simulation failed/.test(e?.message || "")) {
+            e.positionLeftOpen = true;
+            e.message = `${e.message}\nStatus transaksi belum pasti, posisi ${newPosition.publicKey.toString()} mungkin sudah terbuka. Cek 📊 Positions sebelum deploy ulang.`;
+          }
+          throw e;
+        }
         txHashes.push(txHash);
         log("deploy", `Create tx ${i + 1}/${createTxArray.length}: ${txHash}`);
       }
 
-      // Phase 2: Add liquidity (may be multiple txs)
-      const addTxs = await pool.addLiquidityByStrategyChunkable({
-        positionPubKey: newPosition.publicKey,
-        user: wallet.publicKey,
-        totalXAmount: totalXLamports,
-        totalYAmount: totalYLamports,
-        strategy: { minBinId, maxBinId, strategyType },
-        slippage: 10, // 10%
-      });
-      const addTxArray = Array.isArray(addTxs) ? addTxs : [addTxs];
+      // Phase 2: Add liquidity (may be multiple txs). The position must be visible first,
+      // otherwise the add simulates against a missing account (AccountOwnedByWrongProgram 0xbbf).
+      // Everything after the create sits inside this try: a failure while BUILDING the add txs
+      // must clean up the empty position exactly like a failure while sending them.
       try {
+        const createSlot = await slotOf(conn, txHashes[txHashes.length - 1]);
+        await waitForOwner(conn, newPosition.publicKey, pool.program.programId);
+        const addTxs = await pool.addLiquidityByStrategyChunkable({
+          positionPubKey: newPosition.publicKey,
+          user: wallet.publicKey,
+          totalXAmount: totalXLamports,
+          totalYAmount: totalYLamports,
+          strategy: { minBinId, maxBinId, strategyType },
+          slippage: 10, // 10%
+        });
+        const addTxArray = Array.isArray(addTxs) ? addTxs : [addTxs];
         for (let i = 0; i < addTxArray.length; i++) {
-          const txHash = await sendAndConfirmTransaction(getConnection(), addTxArray[i], [wallet]);
+          const txHash = await sendRetryVisible(conn, addTxArray[i], [wallet], { minContextSlot: createSlot });
           txHashes.push(txHash);
           log("deploy", `Add liquidity tx ${i + 1}/${addTxArray.length}: ${txHash}`);
         }
       } catch (addErr) {
-        // Posisi SUDAH live on-chain (create landed) dengan liquidity parsial.
-        if (txHashes.length > 0) {
+        // Create landed but no liquidity went in: close the empty position right away so a
+        // failed deploy never leaves an empty position (rent comes back to the wallet).
+        const addsLanded = txHashes.length - createTxArray.length;
+        if (addsLanded === 0) {
+          try {
+            const fresh = await poolOn(conn, pool_address);
+            const closeTx = await fresh.closePositionIfEmpty({ owner: wallet.publicKey, position: await fresh.getPosition(newPosition.publicKey) });
+            const sig = await sendAndConfirmTransaction(conn, closeTx, [wallet]);
+            log("deploy_error", `add gagal, posisi kosong ${newPosition.publicKey.toString().slice(0, 8)} langsung ditutup: ${sig}`);
+            addErr.message = `${addErr.message}\nPosisi kosong sudah ditutup otomatis, sewa balik ke wallet.`;
+          } catch (closeErr) {
+            log("deploy_error", `posisi kosong ${newPosition.publicKey.toString().slice(0, 8)} gagal ditutup: ${closeErr.message}`);
+            addErr.positionLeftOpen = true;
+          }
+        } else {
+          // Posisi SUDAH live on-chain (create landed) dengan liquidity parsial.
           log("deploy_error", `PARTIAL DEPLOY (${addErr.message}) — posisi ${newPosition.publicKey.toString().slice(0, 8)} live on-chain dgn liquidity parsial. Cek 📊 Positions lalu exit manual bila perlu.`);
+          addErr.positionLeftOpen = true;
         }
         throw addErr;
       }
@@ -376,8 +460,16 @@ export async function deployPosition({
         strategy: { maxBinId, minBinId, strategyType },
         slippage: 1000, // 10% in bps
       });
-      const txHash = await sendAndConfirmTransaction(getConnection(), tx, [wallet, newPosition]);
-      txHashes.push(txHash);
+      try {
+        txHashes.push(await sendAndConfirmTransaction(conn, tx, [wallet, newPosition]));
+      } catch (e) {
+        // Preflight rejection = nothing sent. Otherwise (confirm timeout) it may have landed.
+        if (!/Simulation failed|simulation failed/.test(e?.message || "")) {
+          e.positionLeftOpen = true;
+          e.message = `${e.message}\nStatus transaksi belum pasti, posisi ${newPosition.publicKey.toString()} mungkin sudah terbuka. Cek 📊 Positions sebelum deploy ulang.`;
+        }
+        throw e;
+      }
     }
 
     log("deploy", `SUCCESS — ${txHashes.length} tx(s): ${txHashes[0]}`);
@@ -406,7 +498,7 @@ export async function deployPosition({
     };
   } catch (error) {
     log("deploy_error", error.message);
-    return { success: false, error: error.message };
+    return { success: false, error: error.message, partial: !!error.positionLeftOpen };
   }
 }
 
@@ -421,14 +513,39 @@ export async function searchPools({ query, limit = 10 }) {
     query,
     total: pools.length,
     pools: pools.map((p) => ({
+      kind: "dlmm",
       pool: p.address || p.pool_address,
       name: p.name,
       bin_step: p.pool_config?.bin_step ?? p.bin_step ?? p.dlmm_params?.bin_step,
       fee_pct: p.pool_config?.base_fee_pct ?? p.base_fee_percentage ?? p.fee_pct,
       tvl: p.tvl ?? p.liquidity,
-      volume_24h: p.volume?.h24 ?? p.trade_volume_24h,
+      volume_24h: p.volume?.["24h"] ?? p.volume?.h24 ?? p.trade_volume_24h,
       token_x: { symbol: p.mint_x_symbol ?? p.token_x?.symbol, mint: p.mint_x ?? p.token_x?.address },
       token_y: { symbol: p.mint_y_symbol ?? p.token_y?.symbol, mint: p.mint_y ?? p.token_y?.address },
+    })),
+  };
+}
+
+/** DLMM Pro (tick) pools for a token, from Meteora's Pro data API. */
+export async function searchProPools({ query, limit = 10 }) {
+  const url = `https://dlmm-pro.datapi.meteora.ag/pools?query=${encodeURIComponent(query)}&page_size=${limit}`;
+  const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
+  if (!res.ok) throw new Error(`Pro pool search API error: ${res.status} ${res.statusText}`);
+  const data = await res.json();
+  const pools = (Array.isArray(data) ? data : data.data || []).slice(0, limit);
+  return {
+    query,
+    total: pools.length,
+    pools: pools.map((p) => ({
+      kind: "pro",
+      pool: p.address,
+      name: p.name,
+      tick_spacing: p.pool_config?.tick_spacing ?? null,
+      fee_pct: p.pool_config?.base_fee_pct ?? null,
+      tvl: p.tvl,
+      volume_24h: p.volume?.["24h"] ?? null,
+      token_x: { symbol: p.token_x?.symbol, mint: p.token_x?.address },
+      token_y: { symbol: p.token_y?.symbol, mint: p.token_y?.address },
     })),
   };
 }
@@ -444,9 +561,9 @@ export async function claimFees({ position_address, pool_address }) {
   try {
     log("claim", `Claiming fees for position: ${position_address}`);
     const wallet = getWallet();
-    // Clear cached pool so SDK loads fresh position fee state
     poolCache.delete(pool_address);
-    const pool = await getPool(pool_address);
+    const conn = getPinnedConnection();
+    const pool = await poolOn(conn, pool_address);
 
     const positionData = await pool.getPosition(new PublicKey(position_address));
     const txs = await pool.claimSwapFee({
@@ -459,7 +576,7 @@ export async function claimFees({ position_address, pool_address }) {
 
     const txHashes = [];
     for (const tx of txs) {
-      const txHash = await sendAndConfirmTransaction(getConnection(), tx, [wallet]);
+      const txHash = await sendAndConfirmTransaction(conn, tx, [wallet]);
       txHashes.push(txHash);
     }
     log("claim", `SUCCESS txs: ${txHashes.join(", ")}`);
@@ -483,9 +600,9 @@ export async function closePosition({ position_address, pool_address }) {
     log("close", `Closing position: ${position_address}`);
     const wallet = getWallet();
 
-    // Clear cached pool so SDK loads fresh position fee state
     poolCache.delete(pool_address);
-    const pool = await getPool(pool_address);
+    const conn = getPinnedConnection(); // one RPC for claim + remove + close
+    const pool = await poolOn(conn, pool_address);
     const positionPubKey = new PublicKey(position_address);
     const claimTxHashes = [];
     const closeTxHashes = [];
@@ -527,7 +644,7 @@ export async function closePosition({ position_address, pool_address }) {
       });
       if (claimTxs && claimTxs.length > 0) {
         for (const tx of claimTxs) {
-          const claimHash = await sendAndConfirmTransaction(getConnection(), tx, [wallet]);
+          const claimHash = await sendAndConfirmTransaction(conn, tx, [wallet]);
           claimTxHashes.push(claimHash);
         }
         log("close", `Step 1 OK (claim only): ${claimTxHashes.join(", ")}`);
@@ -549,7 +666,7 @@ export async function closePosition({ position_address, pool_address }) {
       });
 
       for (const tx of Array.isArray(closeTx) ? closeTx : [closeTx]) {
-        const txHash = await sendAndConfirmTransaction(getConnection(), tx, [wallet]);
+        const txHash = await sendAndConfirmTransaction(conn, tx, [wallet]);
         closeTxHashes.push(txHash);
       }
     } else {
@@ -558,7 +675,7 @@ export async function closePosition({ position_address, pool_address }) {
         owner: wallet.publicKey,
         position: { publicKey: positionPubKey },
       });
-      const txHash = await sendAndConfirmTransaction(getConnection(), closeTx, [wallet]);
+      const txHash = await sendAndConfirmTransaction(conn, closeTx, [wallet]);
       closeTxHashes.push(txHash);
     }
     const txHashes = [...claimTxHashes, ...closeTxHashes];
@@ -658,13 +775,14 @@ export async function withdrawAndAdd({ pool_address, position_address, side, str
   }
 
   const wallet = owner || getWallet();
-  const conn = getConnection();
+  const conn = getPinnedConnection(); // one RPC for withdraw + balance read + add
   const positionPubKey = new PublicKey(position_address);
   const removeTxs = [];
   const addTxs = [];
   try {
     const before = await sideBalance(conn, wallet.publicKey, plan);
-    const txs = await plan.pool.removeLiquidity({
+    const wpool = await poolOn(conn, pool_address);
+    const txs = await wpool.removeLiquidity({
       user: wallet.publicKey,
       position: positionPubKey,
       fromBinId: plan.fromBinId,
@@ -683,7 +801,7 @@ export async function withdrawAndAdd({ pool_address, position_address, side, str
 
     // The active bin may have moved while withdrawing: keep the re-add on the correct side.
     poolCache.delete(pool_address);
-    const pool = await getPool(pool_address);
+    const pool = await poolOn(conn, pool_address);
     const active = (await pool.getActiveBin()).binId;
     let lo = plan.fromBinId, hi = plan.toBinId;
     if (side === "token") lo = Math.max(lo, active + 1);

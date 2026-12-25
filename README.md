@@ -4,11 +4,13 @@ Bot Telegram **manual** untuk liquidity providing di [Meteora](https://app.meteo
 
 Berbasis [DLMM-manual-byPureXBT](https://github.com/itsmepure/DLMM-manual-byPureXBT), ditambah multi-wallet, RPC rolling, DLMM Pro, flip / auto flip, PnL card dengan chart asli, notif close di luar bot, dan claim & sell.
 
+[Peta kode dan tes regresi](docs/CODEMAP.md): cari file dari fitur, telusuri jalur transaksi, dan lihat risiko yang belum tertutup tes.
+
 ## Fitur
 
 | Fitur | Keterangan |
 |---|---|
-| 🚀 **Deploy** | Paste CA token → pilih pool → strategi **Spot / Bid-Ask / Curve** → amount → range → konfirmasi. Single-sided SOL. |
+| 🚀 **Deploy** | Paste mint, pilih pool dan atur strategi, amount, serta range di satu panel. **⚙️ Preset amount & range** mengubah tombol cepat. **Wave** tersedia khusus Pro. Deploy memakai SOL satu sisi. |
 | 📊 **Positions** | DLMM biasa + DLMM Pro: nilai, PnL, fee, range bar, status in/out-range (untuk Pro dalam % harga). |
 | 💸 **Claim / Claim & Sell** | Claim fee, atau claim lalu jual hasil claim saja ke SOL (token lain di wallet tidak disentuh). |
 | 🚪 **Exit / Exit & Sell** | Remove 100% + claim + close, opsional jual token posisi ke SOL via Jupiter. |

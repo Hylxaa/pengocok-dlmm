@@ -159,6 +159,52 @@ export function makeRotatingFetch(baseFetch = globalThis.fetch) {
 }
 
 /**
+ * fetch() that sticks to ONE RPC for a whole multi-tx operation (withdraw then add, open then
+ * fund). Rotating mid-operation lets the next tx be simulated on an RPC that has not seen the
+ * previous one yet (stale balance / account not created). Falls over only when the pinned RPC
+ * errors (429/5xx/unreachable), then sticks to the next one.
+ */
+export function makePinnedFetch(baseFetch = globalThis.fetch, initialOrder = null) {
+  let order = initialOrder ? [...initialOrder] : null;
+  return async function pinnedFetch(_endpoint, init) {
+    if (!order) order = nextOrder();
+    if (!order.length) throw new Error("RPC belum di-set. Buka 🌐 RPC → ➕ Add RPC.");
+    let lastError = null;
+    let lastResponse = null;
+    for (let i = 0; i < order.length; i++) {
+      const url = order[0];
+      const s = stat(url);
+      const t0 = Date.now();
+      try {
+        const res = await baseFetch(url, init);
+        s.lastMs = Date.now() - t0;
+        if (!retryable(res.status)) {
+          s.ok++; s.lastError = null; s.cooldownUntil = 0;
+          return res;
+        }
+        s.fail++; s.lastError = `HTTP ${res.status}`; s.cooldownUntil = Date.now() + COOLDOWN_MS;
+        lastResponse = res;
+      } catch (e) {
+        s.fail++; s.lastError = "tidak bisa terhubung"; s.cooldownUntil = Date.now() + COOLDOWN_MS;
+        lastError = e;
+      }
+      order.push(order.shift()); // pin moves to the next RPC
+    }
+    if (lastResponse) return lastResponse;
+    throw lastError ?? new Error("Semua RPC gagal");
+  };
+}
+
+/** New Connection pinned to one RPC; create one per write operation. The websocket used for
+ * confirmations is the same RPC as the HTTP calls, so "confirmed" means confirmed there. */
+export function getPinnedConnection() {
+  const urls = poolUrls();
+  if (!urls.length) throw new Error("RPC belum di-set. Buka 🌐 RPC → ➕ Add RPC.");
+  const order = nextOrder(urls);
+  return new Connection(order[0], { commitment: "confirmed", fetch: makePinnedFetch(globalThis.fetch, order) });
+}
+
+/**
  * Shared Connection over the whole pool. The first RPC is only the nominal endpoint
  * (also used for websocket confirmations); every HTTP request is rotated.
  */

@@ -13,7 +13,7 @@
 import { ComputeBudgetProgram, PublicKey, Transaction, sendAndConfirmTransaction } from "@solana/web3.js";
 import BN from "bn.js";
 import Decimal from "decimal.js";
-import { getConnection } from "../rpcs.js";
+import { getConnection, getPinnedConnection } from "../rpcs.js";
 import { getActiveKeypair } from "../wallets.js";
 import { log } from "../logger.js";
 
@@ -215,29 +215,29 @@ function txSize(ixs, payer) {
   }
 }
 
-async function sendIxs(conn, wallet, ixs) {
+async function sendIxs(conn, wallet, ixs, minContextSlot) {
   const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: CU_LIMIT }), ...ixs);
-  return sendAndConfirmTransaction(conn, tx, [wallet], { commitment: "confirmed" });
+  return sendAndConfirmTransaction(conn, tx, [wallet], { commitment: "confirmed", ...(minContextSlot ? { minContextSlot } : {}) });
 }
 
 /**
  * Run a sequence of SDK tx builders. Tries one merged transaction first; when it does
  * not fit, each builder is rebuilt from fresh chain state and sent on its own.
  */
-async function runSteps(conn, wallet, builders, sigs) {
+async function runSteps(conn, wallet, builders, sigs, minContextSlot) {
   const owner = wallet.publicKey;
   if (builders.length > 1) {
     const txs = [];
     for (const b of builders) txs.push(await b());
     const merged = mergeInstructions(txs, owner);
     if (txSize(merged, owner) <= TX_LIMIT) {
-      sigs.push(await sendIxs(conn, wallet, merged));
+      sigs.push(await sendIxs(conn, wallet, merged, minContextSlot));
       return;
     }
   }
   for (const b of builders) {
     const tx = await b();
-    sigs.push(await sendIxs(conn, wallet, mergeInstructions([tx], owner)));
+    sigs.push(await sendIxs(conn, wallet, mergeInstructions([tx], owner), minContextSlot));
   }
 }
 
@@ -260,10 +260,20 @@ async function walletAmounts(conn, owner, st) {
 // ─── Public API ─────────────────────────────────────────────────
 
 /** Active column index (tick / spacing), used as the "bin" for Auto. */
-export async function getActiveColumnPro({ pool_address }) {
-  const c = await proClient(getConnection());
+export async function getActiveColumnPro({ pool_address, withPrice = false }) {
+  const conn = getConnection();
+  const c = await proClient(conn);
   const pool = await c.state.fetchPool(new PublicKey(pool_address));
-  return { binId: Math.floor(pool.tickCurrentId / pool.tickSpacing), tick: pool.tickCurrentId, spacing: pool.tickSpacing };
+  const out = { binId: Math.floor(pool.tickCurrentId / pool.tickSpacing), tick: pool.tickCurrentId, spacing: pool.tickSpacing };
+  if (withPrice) {
+    const s = await proSdk();
+    const [mx, my] = await Promise.all([
+      mintInfo(conn, pool.tokenXMint, s.getTokenProgram(pool.tokenXFlag)),
+      mintInfo(conn, pool.tokenYMint, s.getTokenProgram(pool.tokenYFlag)),
+    ]);
+    out.price = 1.0001 ** pool.tickCurrentId * 10 ** (mx.decimals - my.decimals);
+  }
+  return out;
 }
 
 /** Read-only plan for the confirm screen. */
@@ -305,7 +315,7 @@ export async function planWithdrawAddPro({ pool_address, position_address, side,
   };
 }
 
-const STRATEGY = { spot: "Spot", curve: "Curve", bid_ask: "BidAsk" };
+const STRATEGY = { spot: "Spot", curve: "Curve", bid_ask: "BidAsk", wave: "Wave" };
 
 /**
  * Withdraw the selected asset from a Pro position and re-add it with `strategy`.
@@ -313,7 +323,7 @@ const STRATEGY = { spot: "Spot", curve: "Curve", bid_ask: "BidAsk" };
  */
 export async function withdrawAndAddPro({ pool_address, position_address, side, strategy, owner }) {
   if (!STRATEGY[strategy]) return { success: false, error: `Strategy tidak valid: ${strategy}` };
-  const conn = getConnection();
+  const conn = getPinnedConnection(); // one RPC for the whole operation
   let plan;
   try {
     plan = await planWithdrawAddPro({ pool_address, position_address, side, conn });
@@ -389,11 +399,13 @@ export async function withdrawAndAddPro({ pool_address, position_address, side, 
     const room = MAX_SLOTS - start - keep.length;
     if (room < 1) throw new Error(`Slot posisi penuh (maks ${MAX_SLOTS} range); aset disimpan di wallet`);
     const s = fresh.s;
-    const shape = s.buildLiquidityShape({
-      strategy: s.StrategyType[STRATEGY[strategy]],
-      minTickId: lo, maxTickId: hi - sp, tickSpacing: sp, currentTickId: fresh.cur,
-      layout: s.LiquidityLayout.Vertical, maxRanges: room,
-    });
+    // Same layers Meteora web builds for a one-sided deposit (token above / SOL below price).
+    const shape = { ranges: meteoraProLayers({
+      strategy, lower: lo, upper: hi, side: side === "token" ? "x" : "y",
+      pool: { tickCurrentId: fresh.cur, tickSpacing: sp, sqrtPrice: fresh.sqrt },
+      sqrtAt: (t) => s.getSqrtPriceFromTickId(t),
+    }) };
+    if (shape.ranges.length > room) throw new Error(`Butuh ${shape.ranges.length} range, sisa slot ${room}; aset disimpan di wallet`);
     const epoch = BigInt((await conn.getEpochInfo("confirmed")).epoch);
     const amountX = side === "token" ? amount : 0n;
     const amountY = side === "sol" ? amount : 0n;
@@ -442,11 +454,384 @@ export async function withdrawAndAddPro({ pool_address, position_address, side, 
   }
 }
 
+// ─── Deploy (new position, single-sided SOL below price) ─────────
+
+/**
+ * Tick range of a single-sided SOL deploy, like the classic bot: liquidity only below
+ * the active column. `downside_pct` or `columns` (bins_below as tick columns) sets the floor.
+ * Upper bound = floor(current tick) (exclusive), so nothing sits at or above price.
+ */
+export function proDeployRange({ cur, spacing, downside_pct, columns }) {
+  const top = floorTo(cur, spacing);
+  let n;
+  if (columns != null) n = Math.max(1, Math.round(Number(columns)));
+  else {
+    const p = Number(downside_pct) / 100;
+    if (!(p > 0) || p >= 1) throw new Error("downside_pct harus 0-100");
+    // ticks for the % drop: 1.0001^-t = 1 - p
+    n = Math.max(1, Math.ceil(-Math.log(1 - p) / Math.log(1.0001) / spacing));
+  }
+  return { lower: top - n * spacing, upper: top, columns: n };
+}
+
+/** % below price covered by `columns` tick columns of `spacing`. */
+export const proPctForColumns = (columns, spacing) => (1 - 1.0001 ** -(Number(columns) * Number(spacing))) * 100;
+
+const STRATEGY_TYPES = { spot: "Spot", curve: "Curve", bid_ask: "BidAsk", wave: "Wave" };
+
+
+// ─── Meteora web strategy layers (ported 1:1 from app.meteora.ag, module 81508 + 62897) ─────
+// pool = { tickCurrentId, tickSpacing, sqrtPrice }; sqrtAt(tick) -> sqrt price (BN or number).
+const leq = (a, b) => (typeof a === "number" ? a <= b : a.lte(b));
+const tickFloor = (p) => Math.floor(p.tickCurrentId / p.tickSpacing) * p.tickSpacing; // r()
+/** o(): first usable tick for X above price. */
+const tickAboveX = (p, sqrtAt) => { const t = tickFloor(p); return leq(p.sqrtPrice, sqrtAt(t)) ? t : t + p.tickSpacing; };
+/** s(): top usable tick for Y below price. */
+const tickBelowY = (p, sqrtAt) => { const t = tickFloor(p), n = t + p.tickSpacing; return leq(sqrtAt(n), p.sqrtPrice) ? n : t; };
+
+function meteoraCurve(p, min, max, n = 8) {
+  const sp = p.tickSpacing, s = min / sp, c = max / sp, r = p.tickCurrentId;
+  let i, l;
+  if (r < min) i = l = s; else if (r >= max) i = l = c; else { i = Math.floor(r / sp); l = i + 1; }
+  const h = i - s, d = c - l, m = Math.min(n, Math.max(h, d, 1));
+  return Array.from({ length: m }, (_, k) => {
+    const nn = m - k;
+    return { tickLowerId: (i - Math.ceil((h * nn) / m)) * sp, tickUpperId: (l + Math.ceil((d * nn) / m)) * sp, weight: 1 };
+  });
+}
+
+function meteoraBidAsk(p, min, max, sqrtAt, n = 8) {
+  const sp = p.tickSpacing, clamp = (x) => Math.min(Math.max(x, min), max);
+  const r = min / sp, c = max / sp, h = clamp(tickBelowY(p, sqrtAt)) / sp, d = clamp(tickAboveX(p, sqrtAt)) / sp;
+  const m = h - r, u = c - d, pp = Math.min(n, m), f = Math.min(n, u), v = Math.floor(m / pp), g = Math.floor(u / f);
+  const out = [{ tickLowerId: min, tickUpperId: max }];
+  for (let e = 1; e < pp; e++) out.push({ tickLowerId: min, tickUpperId: (h - v * e) * sp });
+  for (let e = 1; e < f; e++) out.push({ tickLowerId: (d + g * e) * sp, tickUpperId: max });
+  return out.map((x) => ({ ...x, weight: 1 }));
+}
+
+const WAVE_HEIGHTS = [8, 8, 7, 7, 6, 6, 5, 5, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8];
+const WAVE_SEG = 16;
+const bgcd = (a, b) => (b === 0n ? a : bgcd(b, a % b));
+const igcd = (a, b) => (b === 0 ? a : igcd(b, a % b));
+/** CD(): n+1 evenly spaced edge ticks between lower and upper. */
+const edgeTicks = (lo, hi, n, sp) => { const cols = (hi - lo) / sp; return Array.from({ length: n + 1 }, (_, a) => lo + Math.floor((cols * a) / n) * sp); };
+/** hd(): merge repeated edges (range narrower than 16 columns), averaging their heights. */
+function mergeEdges(edges, heights) {
+  if (edges[0] === undefined) return { edgeTicks: [], heights: [] };
+  const groups = [];
+  let acc = { sum: 0n, count: 0 };
+  heights.forEach((h, n) => {
+    acc = { sum: acc.sum + h, count: acc.count + 1 };
+    if (edges[n + 1] > edges[n]) { groups.push({ upper: edges[n + 1], ...acc }); acc = { sum: 0n, count: 0 }; }
+  });
+  const last = groups[groups.length - 1];
+  if (acc.count > 0 && last) { last.sum += acc.sum; last.count += acc.count; }
+  const lcm = BigInt(groups.reduce((x, g) => (x / igcd(x, g.count)) * g.count, 1));
+  return { edgeTicks: [edges[0], ...groups.map((g) => g.upper)], heights: groups.map((g) => (g.sum * lcm) / BigInt(g.count)) };
+}
+/** o(): decompose a height profile into stacked ranges, "newest" or "oldest" first. */
+function stackHeights(hs, order) {
+  const out = [], open = [];
+  let prev = 0n;
+  for (let r = 0; r <= hs.length; r++) {
+    const h = hs[r] ?? 0n;
+    if (h > prev) open.push({ lo: r, weight: h - prev });
+    let drop = prev - h;
+    while (drop > 0n) {
+      const idx = order === "newest" ? open.length - 1 : 0, top = open[idx], a = top.weight < drop ? top.weight : drop;
+      out.push({ lo: top.lo, hi: r, weight: a });
+      top.weight -= a; drop -= a;
+      if (top.weight === 0n) open.splice(idx, 1);
+    }
+    prev = h;
+  }
+  return out;
+}
+function meteoraWave(p, min, max, sqrtAt, side) {
+  const scaled = WAVE_HEIGHTS.map((h) => BigInt(Math.max(0, Math.round(1e6 * h))));
+  const lowH = scaled.slice(0, WAVE_SEG), highH = scaled.slice(WAVE_SEG);
+  const mid = side === "x" ? min : side === "y" ? max : Math.min(Math.max(tickBelowY(p, sqrtAt), min), max);
+  const segs = [{ lower: min, upper: mid, heights: lowH }, { lower: mid, upper: max, heights: highH }].filter((x) => x.lower < x.upper);
+  const edges = segs.flatMap((x, n) => edgeTicks(x.lower, x.upper, WAVE_SEG, p.tickSpacing).slice(n !== 0 ? 1 : 0));
+  const g = mergeEdges(edges, segs.flatMap((x) => x.heights));
+  const a = stackHeights(g.heights, "newest"), b = stackHeights(g.heights, "oldest");
+  const layers = b.length < a.length ? b : a;
+  const div = layers.reduce((x, l) => bgcd(x, l.weight), 0n);
+  return layers.map((l) => ({ tickLowerId: g.edgeTicks[l.lo], tickUpperId: g.edgeTicks[l.hi], weight: Number(l.weight / div) }));
+}
+
+/**
+ * Pro ranges exactly like Meteora web for a deposit of only SOL (Y) below price.
+ * Spot = 1 range; Curve / Bid-Ask = up to 8 stacked ranges with equal liquidity; Wave = height
+ * profile [8,8,7,7,6,6,5,5,4…] decomposed into weighted ranges.
+ */
+export function meteoraProLayers({ strategy, pool, lower, upper, sqrtAt, side = "y" }) {
+  if (!(upper > lower)) throw new Error("Range terlalu sempit");
+  switch (strategy) {
+    case "spot": return [{ tickLowerId: lower, tickUpperId: upper, weight: 1 }];
+    case "curve": return meteoraCurve(pool, lower, upper);
+    case "bid_ask": return meteoraBidAsk(pool, lower, upper, sqrtAt);
+    case "wave": return meteoraWave(pool, lower, upper, sqrtAt, side);
+    default: throw new Error(`Strategy tidak valid: ${strategy}`);
+  }
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const PRO_PROGRAM = "dPro1D5wiqnGMH8vMDG23jh35btTHoWdyqXjqkqxe8n";
+
+/** True when a tx failed only because the RPC has not seen a just-created account yet. */
+export function isNotVisibleYet(e) {
+  const t = `${e?.message || ""} ${(e?.logs || e?.transactionLogs || []).join(" ")}`;
+  return /AccountOwnedByWrongProgram|0xbbf|AccountNotInitialized|0xbc4|Minimum context slot|-32016/.test(t);
+}
+
+/** Poll until `pubkey` reads as a Pro-owned account (every call may hit another rotated RPC). */
+export async function waitForProAccount(conn, pubkey, { tries = 3, timeoutMs = 20000, delayMs = 700 } = {}) {
+  const end = Date.now() + timeoutMs;
+  let ok = 0;
+  while (Date.now() < end) {
+    const info = await conn.getAccountInfo(pubkey, "confirmed").catch(() => null);
+    // must be seen on several consecutive reads so every rotated RPC has caught up
+    ok = info?.owner?.toBase58() === PRO_PROGRAM ? ok + 1 : 0;
+    if (ok >= tries) return true;
+    await sleep(delayMs);
+  }
+  return false;
+}
+
+/** True when the add was rejected because the price moved into the range after the quote (ExceededSlippage 6019). */
+export function isPriceMoved(e) {
+  const t = `${e?.message || ""} ${(e?.logs || e?.transactionLogs || []).join(" ")}`;
+  return /ExceededSlippage|0x1783/.test(t);
+}
+
+export const DEPLOY_ATTEMPTS = 3;
+
+/**
+ * Retry `once()` with a fresh quote while the price keeps moving into the range.
+ * `once` throws with `positionLeftOpen` when a position stayed on-chain; that is never retried.
+ */
+export async function retryOnPriceMove(once, { attempts = DEPLOY_ATTEMPTS, delayMs = 400, onRetry = () => {} } = {}) {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await once(attempt);
+    } catch (e) {
+      if (attempt >= attempts || !isPriceMoved(e) || e.positionLeftOpen) throw e;
+      onRetry(attempt, e);
+      await sleep(delayMs);
+    }
+  }
+}
+
+/**
+ * Open a new Pro position on `pool_address` and add `amount_sol` SOL below price with
+ * `strategy`. Range: `downside_pct`, or `bins_below` = tick columns. Returns the classic
+ * deploy result shape (position, txs, bin_range, price_range).
+ *
+ * Open + add go out as ONE transaction (like Meteora web) built from the newest pool state:
+ * either the position opens with the SOL in it, or nothing lands. If the price drops into
+ * the range between quote and send (ExceededSlippage), it re-quotes and tries again.
+ * Only when one transaction is too big does it fall back to open, then add.
+ */
+export async function deployPositionPro({ pool_address, amount_sol, strategy, downside_pct, bins_below, pool_name }) {
+  if (!STRATEGY_TYPES[strategy]) return { success: false, error: `Strategy tidak valid: ${strategy}` };
+  const amount = Number(amount_sol);
+  if (!(amount > 0)) return { success: false, error: "Amount SOL harus > 0" };
+  const conn = getPinnedConnection(); // one RPC for the whole operation
+  const lamports = BigInt(Math.floor(amount * 1e9));
+  const sigs = [];
+  try {
+    const s = await proSdk();
+    const c = await proClient(conn);
+    const poolPk = new PublicKey(pool_address);
+    const first = await c.state.fetchPool(poolPk);
+    if (first.tokenYMint.toBase58() !== SOL_MINT) throw new Error("Deploy Pro cuma untuk pool XXX-SOL (SOL di sisi quote)");
+    const tokenXProgram = s.getTokenProgram(first.tokenXFlag);
+    const tokenYProgram = s.getTokenProgram(first.tokenYFlag);
+    const [mintX, mintY] = await Promise.all([mintInfo(conn, first.tokenXMint, tokenXProgram), mintInfo(conn, first.tokenYMint, tokenYProgram)]);
+    const epoch = BigInt((await conn.getEpochInfo("confirmed")).epoch);
+    const sqrtAt = (t) => s.getSqrtPriceFromTickId(t);
+
+    // Range, Meteora layers and liquidity multiplier from one pool snapshot.
+    const quote = (pool) => {
+      const sp = pool.tickSpacing;
+      const r = proDeployRange({ cur: pool.tickCurrentId, spacing: sp, downside_pct, columns: bins_below });
+      const ranges = meteoraProLayers({ strategy, pool: { tickCurrentId: pool.tickCurrentId, tickSpacing: sp, sqrtPrice: pool.sqrtPrice }, lower: r.lower, upper: r.upper, sqrtAt });
+      if (ranges.length > MAX_SLOTS) throw new Error(`Butuh ${ranges.length} range, maks ${MAX_SLOTS}: persempit range`);
+      const multiplier = s.multiplierFromAmounts({
+        ranges, tickSpacing: sp, currentTickId: pool.tickCurrentId, currentSqrtPrice: pool.sqrtPrice,
+        amountX: bn(0n), amountY: bn(lamports), mintX, mintY, epoch,
+      });
+      if (multiplier.isZero()) throw new Error("Jumlah terlalu kecil untuk strategi ini");
+      return { pool, sp, r, ranges, multiplier };
+    };
+    const summaryOf = (q) => ({
+      pool: pool_address, pool_name, strategy, amount_sol: amount,
+      ticks: [q.r.lower, q.r.upper], columns: q.r.columns, ranges: q.ranges.length, spacing: q.sp,
+      downside_pct: proPctForColumns(q.r.columns, q.sp),
+    });
+    if (process.env.DRY_RUN === "true") return { success: true, dry_run: true, would_deploy: summaryOf(quote(first)), message: "DRY RUN — no transaction sent" };
+
+    const wallet = getActiveKeypair();
+    const me = wallet.publicKey;
+    const { Keypair } = await import("@solana/web3.js");
+
+    const once = async (attempt) => {
+      const q = quote(attempt === 1 ? first : await c.state.fetchPool(poolPk));
+      const nft = Keypair.generate();
+      const tickRanges = q.ranges.map((x) => range(x.tickLowerId, x.tickUpperId));
+      const st = { poolPk, nftMint: nft.publicKey, pool: q.pool, tokenXProgram, tokenYProgram };
+      const byWeight = s.encodeAddLiquidityByWeight({ ranges: q.ranges, maxAmountX: bn(0n), maxAmountY: bn(lamports), multiplier: q.multiplier });
+      byWeight.expectedLayoutVersion = null;
+      const open = await c.position.openPosition({ pool: poolPk, owner: me, payer: me, nftMint: nft.publicKey, tickRanges });
+      Object.assign(open, { client: c, poolPk, tickRanges });
+      const addTx = () => c.position.addLiquidityByWeight({ ...baseAccounts(st, me, tickRanges), parameters: byWeight }).then((x) => x.tx);
+      const merged = mergeInstructions([open.tx, await addTx()], me);
+      if (txSize(merged, me) <= TX_LIMIT) {
+        const tx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: CU_LIMIT }), ...merged);
+        try {
+          sigs.push(await sendAndConfirmTransaction(conn, tx, [wallet, nft], { commitment: "confirmed" }));
+        } catch (e) {
+          // Preflight rejection = nothing was sent. Anything else (confirm timeout, expired
+          // blockhash) may have landed: never retry, tell bos to check Positions.
+          if (!isPreflightReject(e)) markUncertain(e, open.position);
+          throw e;
+        }
+        log("deploy_pro", `open+add ${open.position.toBase58()} ticks ${q.r.lower}..${q.r.upper} (${tickRanges.length} ranges) ${strategy} ${amount} SOL, 1 tx: ${sigs[0]}`);
+      } else {
+        await openThenAdd({ conn, wallet, nft, open, addTx, q, pool_address, sigs });
+      }
+      return { q, position: open.position, nft };
+    };
+
+    const { q, position, nft } = await retryOnPriceMove(once, {
+      onRetry: (attempt) => log("deploy_pro", `harga masuk range sebelum tx landing (attempt ${attempt}), quote ulang`),
+    });
+    const dec = mintX.decimals - mintY.decimals;
+    const price = (t) => 1.0001 ** t * 10 ** dec;
+    return {
+      success: true, kind: "pro", position: position.toBase58(), nft_mint: nft.publicKey.toBase58(),
+      pool: pool_address, pool_name, txs: sigs, ...summaryOf(q),
+      bin_range: { min: Math.floor(q.r.lower / q.sp), max: Math.floor(q.r.upper / q.sp) - 1, active: Math.floor(q.pool.tickCurrentId / q.sp) },
+      price_range: { min: price(q.r.lower), max: price(q.r.upper) },
+    };
+  } catch (e) {
+    log("deploy_pro_error", e.message);
+    const error = isPriceMoved(e) && !e.positionLeftOpen
+      ? `Harga lagi gerak cepat masuk range, ${DEPLOY_ATTEMPTS}x quote ulang tetap kalah cepat. Tidak ada posisi yang terbuka, SOL tetap di wallet. Coba lagi, atau pakai range yang mulai lebih jauh dari harga.`
+      : e.message;
+    return { success: false, error, txs: sigs, partial: !!e.positionLeftOpen };
+  }
+}
+
+/**
+ * Fallback when open + add do not fit one transaction: open the NFT, wait until the RPC
+ * sees it, then add. A failed add closes the empty position right away (rent back), so
+ * a failed deploy never leaves a 0-SOL position; if that close fails too the error is
+ * marked `positionLeftOpen` and not retried.
+ */
+async function openThenAdd({ conn, wallet, nft, open, addTx, q, pool_address, sigs }) {
+  const openTx = new Transaction().add(ComputeBudgetProgram.setComputeUnitLimit({ units: CU_LIMIT }), ...open.tx.instructions);
+  try {
+    sigs.push(await sendAndConfirmTransaction(conn, openTx, [wallet, nft], { commitment: "confirmed" }));
+  } catch (e) {
+    if (!isPreflightReject(e)) markUncertain(e, open.position);
+    throw e;
+  }
+  const openSig = sigs.at(-1);
+  const positionAddr = open.position.toBase58();
+  const openSlot = (await conn.getSignatureStatus(openSig).catch(() => null))?.value?.slot ?? 0;
+  log("deploy_pro", `open ${positionAddr} ticks ${q.r.lower}..${q.r.upper} (${q.ranges.length} ranges): ${openSig}`);
+  try {
+    await waitForProAccount(conn, open.position);
+    for (let attempt = 1; ; attempt++) {
+      try {
+        await runSteps(conn, wallet, [addTx], sigs, openSlot);
+        break;
+      } catch (e) {
+        if (attempt >= 6 || !isNotVisibleYet(e)) throw e;
+        log("deploy_pro", `position not visible on RPC yet, retry ${attempt}`);
+        await sleep(1500);
+        await waitForProAccount(conn, open.position);
+      }
+    }
+    log("deploy_pro", `add: ${sigs.at(-1)}`);
+  } catch (e) {
+    // A confirm timeout can hide an add that DID land. So cleanup never withdraws: it sends only
+    // the program's close_position, which the program itself rejects when the position holds
+    // liquidity (PositionIsNotEmpty 6033). Empty -> rent back; not empty -> left for Positions.
+    const close = () => closeIfEmptyPro({ conn, wallet, c: open.client, poolPk: open.poolPk, nftMint: nft.publicKey, tickRanges: open.tickRanges });
+    const closed = await closeEmptyPro({ conn, position: open.position, pool_address, openSlot, close });
+    if (closed) {
+      sigs.length = 0; // nothing of this attempt is left on-chain
+      e.message = `${e.message}\nPosisi kosong sudah ditutup otomatis, sewa balik ke wallet.`;
+    } else {
+      e.positionLeftOpen = true;
+    }
+    throw e;
+  }
+}
+
+/**
+ * Close the just-opened, still empty position on the SAME RPC that saw the open, and report
+ * true only when a close tx landed and the account reads as gone. "Already closed" without a
+ * close tx (an RPC that has not seen the open yet) is not proof: it returns false so the caller
+ * reports the position as possibly open instead of claiming the rent came back.
+ */
+/** True when the RPC rejected the tx in preflight simulation, i.e. it never reached the chain. */
+export function isPreflightReject(e) {
+  return /Simulation failed|simulation failed/.test(e?.message || "");
+}
+
+/** The tx may have landed: flag it so it is never retried and bos is told to check Positions. */
+function markUncertain(e, position) {
+  e.positionLeftOpen = true;
+  e.message = `${e.message}\nStatus transaksi belum pasti, posisi ${position.toBase58()} mungkin sudah terbuka. Cek 📊 Positions sebelum deploy ulang.`;
+  log("deploy_pro_error", `status belum pasti untuk posisi ${position.toBase58().slice(0, 8)}`);
+}
+
+/**
+ * Bare close_position (no withdraw, no claim). The program rejects it with PositionIsNotEmpty
+ * when any liquidity is in the position, so it can only ever close an empty one.
+ */
+export async function closeIfEmptyPro({ conn, wallet, c, poolPk, nftMint, tickRanges }) {
+  const me = wallet.publicKey;
+  const { tx } = await c.position.closePosition({ pool: poolPk, owner: me, nftMint, rentReceiver: me, tickRanges });
+  const sig = await sendIxs(conn, wallet, tx.instructions);
+  return { success: true, close_txs: [sig] };
+}
+
+export async function closeEmptyPro({ conn, position, pool_address, openSlot = 0, close = closePositionPro, delayMs = 700 }) {
+  const addr = position.toBase58();
+  try {
+    if (openSlot) await waitForProAccount(conn, position, { tries: 1, timeoutMs: 8000 });
+    const r = await close({ position_address: addr, pool_address, conn });
+    if (!r.success || !(r.close_txs?.length)) {
+      log("deploy_pro_error", `posisi kosong ${addr.slice(0, 8)} belum pasti tertutup: ${r.error || "tidak ada tx close"}`);
+      return false;
+    }
+    for (let i = 0; i < 5; i++) {
+      const info = await conn.getAccountInfo(position, "confirmed").catch(() => undefined);
+      if (info === null) {
+        log("deploy_pro_error", `posisi kosong ${addr.slice(0, 8)} langsung ditutup: ${r.close_txs.join(", ")}`);
+        return true;
+      }
+      await sleep(delayMs);
+    }
+    log("deploy_pro_error", `posisi kosong ${addr.slice(0, 8)}: tx close ${r.close_txs.join(", ")} landed tapi account masih terbaca`);
+    return false;
+  } catch (ce) {
+    log("deploy_pro_error", `posisi kosong ${addr.slice(0, 8)} gagal ditutup: ${ce.message}`);
+    return false;
+  }
+}
+
 /** Claim every pending fee of a Pro position. */
 export async function claimFeesPro({ position_address, pool_address }) {
   if (process.env.DRY_RUN === "true") return { dry_run: true, would_claim: position_address, message: "DRY RUN — no transaction sent" };
   try {
-    const conn = getConnection();
+    const conn = getPinnedConnection(); // one RPC for the whole operation
     const wallet = getActiveKeypair();
     const st = await readState(pool_address, position_address, conn);
     const fees = await st.c.position.getClaimableFees({ pool: st.poolPk, nftMint: st.nftMint });
@@ -463,12 +848,15 @@ export async function claimFeesPro({ position_address, pool_address }) {
   }
 }
 
-/** Withdraw everything, claim fees and rewards, close the position (burns the NFT, returns rent). */
-export async function closePositionPro({ position_address, pool_address }) {
+/**
+ * Withdraw everything, claim fees and rewards, close the position (burns the NFT, returns rent).
+ * `conn`: reuse the caller's pinned RPC (deploy cleanup must read on the node that saw the open).
+ */
+export async function closePositionPro({ position_address, pool_address, conn: given }) {
   if (process.env.DRY_RUN === "true") return { dry_run: true, would_close: position_address, message: "DRY RUN — no transaction sent" };
   const sigs = [];
   try {
-    const conn = getConnection();
+    const conn = given || getPinnedConnection(); // one RPC for the whole operation
     const wallet = getActiveKeypair();
     const me = wallet.publicKey;
     let st;

@@ -172,6 +172,26 @@ export async function sendPhoto(pngBuffer, caption = "") {
   }
 }
 
+// Photo with an inline keyboard (pool picker card).
+export async function sendPhotoWithButtons(pngBuffer, caption, inlineKeyboard, filename = "card.png") {
+  if (!TOKEN || !chatId || !pngBuffer) return null;
+  try {
+    const form = new FormData();
+    form.append("chat_id", String(chatId));
+    if (caption) form.append("caption", String(caption).slice(0, 1024));
+    form.append("reply_markup", JSON.stringify({ inline_keyboard: inlineKeyboard }));
+    form.append("photo", new Blob([pngBuffer], { type: "image/png" }), filename);
+    const res = await fetchTgRetry(`${BASE}/sendPhoto`, { method: "POST", body: form }, "sendPhoto");
+    if (!res.ok) {
+      log("telegram_error", `sendPhoto ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      return null;
+    }
+    return await res.json();
+  } catch (e) {
+    log("telegram_error", `sendPhoto failed: ${e.message}`);
+    return null;
+  }
+}
 // Persistent keyboard under the chat input (Telegram reply keyboard).
 export const HOME_LABEL = "🏠 Home";
 export const POSITIONS_LABEL = "📊 Positions";
@@ -242,6 +262,7 @@ async function poll(onMessage) {
             callbackQueryId: callback.id,
             callbackData: callback.data,
             messageId: callback.message.message_id,
+            isPhoto: Boolean(callback.message.photo),
           });
           continue;
         }

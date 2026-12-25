@@ -311,33 +311,33 @@ async function confirmExit(msg, a, sell) {
     `⚠️ <b>${sell ? "EXIT & SELL" : "EXIT"} ${esc(positionName(p))}?</b>`,
     `Value: <b>${fmtUsd(valueUsd(p))}</b> · PnL: <b>${signedUsd(pnlUsd(p))}</b> (${signedPct(p.pnl_pct)})`,
     sell
-      ? "Remove liquidity 100% + claim fees + close, lalu jual token posisi ini ke SOL."
+      ? "Remove liquidity 100% + claim fees + close, lalu jual token hasil exit ke SOL (token lama di wallet gak disentuh)."
       : "Remove liquidity 100% + claim fees + close. Token hasil posisi tetap di wallet.",
   ].join("\n"), msg.messageId, [[{ text: sell ? "✅ Exit & Sell" : "✅ Exit", callback_data: `pos:${sell ? "xsg" : "xg"}:${a}` }, ...backTo(a)]]);
 }
 
-// Sell only this position's base token (not every token in the wallet).
-// Reads the raw token balance straight from RPC (one call) instead of the full wallet API.
-async function sellPositionToken(p) {
-  if (!p.base_mint) return [];
-  const mint = normalizeMint(p.base_mint);
-  const label = p.pair?.split("-")[0] || shortAddr(mint);
+/**
+ * Exit & Sell: sell only the tokens the close itself put in the wallet (balance after - before).
+ * Tokens of the same mint that were already in the wallet are never sold. Without a readable
+ * pre-close balance nothing is sold (no guessing).
+ */
+export async function sellExited(p, mint, before, { readRaw = tokenRaw, swap = swapToken, delayMs = 400 } = {}) {
+  const label = p.pair?.split("-")[0] || shortAddr(mint || "");
+  if (!mint) return [];
+  if (before == null) return [`⚠️ ${label} gak dijual: saldo sebelum exit gagal dibaca. Token ada di wallet.`];
   try {
-    const owner = getWallet().publicKey;
-    let raw = 0n;
+    let delta = 0n;
     // Right after close the RPC node can lag a slot: retry briefly instead of a fixed sleep.
-    for (let i = 0; i < 6; i++) {
-      const res = await getConnection().getTokenAccountsByOwner(owner, { mint: new PublicKey(mint) }, "confirmed");
-      raw = res.value.reduce((t, a) => t + a.account.data.readBigUInt64LE(64), 0n);
-      if (raw > 0n) break;
-      await new Promise((r) => setTimeout(r, 400));
+    for (let i = 0; i < 6 && delta === 0n; i++) {
+      delta = claimedDelta(before, await readRaw(mint));
+      if (delta === 0n) await new Promise((r) => setTimeout(r, delayMs));
     }
-    if (raw <= 0n) return ["Tidak ada token posisi yang perlu dijual."];
-    const r = await swapToken({ input_mint: mint, output_mint: "So11111111111111111111111111111111111111112", amount: 0, amount_raw: raw.toString() });
+    if (delta === 0n) return ["Tidak ada token posisi yang perlu dijual."];
+    const r = await swap({ input_mint: mint, output_mint: "So11111111111111111111111111111111111111112", amount: 0, amount_raw: delta.toString() });
     if (r?.success) return [`↩️ ${label} → SOL (${solscanTx(r.tx)})`];
     return [`⚠️ Gagal jual ${label}: ${r?.error || "unknown"}`];
   } catch (e) {
-    log("sell_error", `${mint}: ${e.message}`);
+    log("sell_error", `exit sell ${mint}: ${e.message}`);
     return [`⚠️ Gagal jual ${label}: ${e.message}`];
   }
 }
@@ -397,6 +397,12 @@ async function doExit(msg, a, sell) {
   const p = await findPosition(a);
   if (!p) return showPositions(msg.messageId);
   await editHtmlWithButtons("⏳ Closing position…", msg.messageId, []);
+  // Exit & Sell: read the token balance BEFORE closing, so only what the exit adds gets sold.
+  const mint = sell && p.base_mint ? normalizeMint(p.base_mint) : null;
+  let before = null;
+  if (mint) {
+    try { before = await tokenRaw(mint); } catch (e) { log("sell_error", `exit pre-balance ${mint}: ${e.message}`); }
+  }
   const res = await (isPro(p) ? closePositionPro : closePosition)({ position_address: p.position, pool_address: p.pool });
   if (res.dry_run) return sendMessageWithButtons("🧪 DRY RUN — exit tidak dikirim.", [MENU_ROW]);
   if (!res.success) return sendMessageWithButtons(`❌ Exit gagal: ${res.error}`, [MENU_ROW]);
@@ -413,9 +419,11 @@ async function doExit(msg, a, sell) {
     ? sendCard(p, "POSISI DITUTUP", { exit: true, exitLabel: sell ? "EXIT & SELL" : "MANUAL EXIT" })
     : Promise.resolve(false);
   let sold = [];
-  if (sell) {
+  if (sell && res.already_closed) {
+    sold = ["Posisi sudah tertutup sebelumnya, tidak ada token yang dijual."];
+  } else if (sell) {
     await editHtmlWithButtons("⏳ Posisi ditutup, jual token ke SOL…", msg.messageId, []).catch(() => null);
-    sold = await sellPositionToken(p);
+    sold = await sellExited(p, mint, before);
   }
   const cardSent = await cardPromise;
   resetSession();
