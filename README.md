@@ -1,44 +1,48 @@
-# DLMM Manual — by PureXBT
+# Pengocok DLMM
 
-Bot Telegram **manual** untuk liquidity providing di [Meteora DLMM](https://app.meteora.ag/) (Solana). Tidak ada AI, tidak ada aksi otomatis — **Anda yang menekan tombolnya**, bot yang mengeksekusi on-chain.
+Bot Telegram **manual** untuk liquidity providing di [Meteora](https://app.meteora.ag/) **DLMM** dan **DLMM Pro** (Solana). Anda yang menekan tombolnya, bot yang mengeksekusi on-chain.
 
-Engine diangkat dari agent autonomous [PureXBT-Pool-pureXBT-dlmm-agent](https://github.com/itsmepure/PureXBT-Pool-pureXBT-dlmm-agent-), dipangkas dari seluruh logika AI/screening/auto-management.
+Berbasis [DLMM-manual-byPureXBT](https://github.com/itsmepure/DLMM-manual-byPureXBT), ditambah multi-wallet, RPC rolling, DLMM Pro, flip / auto flip, PnL card dengan chart asli, notif close di luar bot, dan claim & sell.
 
 ## Fitur
 
 | Fitur | Keterangan |
 |---|---|
-| 🚀 **Deploy** | Paste CA/mint token → pilih pool → pilih strategi **Spot / Bid-Ask / Curve** → amount → range → konfirmasi. Single-sided SOL. |
-| 🔍 **Auto-detect CA** | Paste mint token kapan saja di chat — bot langsung mencari pool DLMM-nya. |
-| 🚪 **Exit** | Remove liquidity 100% + claim fees + close dalam satu tombol, lalu **auto-swap** token hasil ke SOL via Jupiter. |
-| 🖼️ **PnL Card** | Setiap close dapat kartu PnL bergambar — `win.png` saat profit, `lose.png` saat loss. |
-| 💸 **Claim fees** | Claim per posisi tanpa harus close. |
-| 📊 **Positions** | Daftar posisi dengan PnL on-chain, nilai, unclaimed fees, status in/out-range, tombol 🔄 Refresh. |
-| 💰 **Balance** | Saldo SOL/USDC/token wallet (Helius, fallback RPC murni). |
-| ⚙️ **Settings** | Preset amount & range bisa diedit langsung dari Telegram. |
-| 🔔 **Alert out-of-range** | Notifikasi saat posisi keluar range (cek tiap 2 menit). Hanya notifikasi — tidak ada auto-close. |
+| 🚀 **Deploy** | Paste CA token → pilih pool → strategi **Spot / Bid-Ask / Curve** → amount → range → konfirmasi. Single-sided SOL. |
+| 📊 **Positions** | DLMM biasa + DLMM Pro: nilai, PnL, fee, range bar, status in/out-range (untuk Pro dalam % harga). |
+| 💸 **Claim / Claim & Sell** | Claim fee, atau claim lalu jual hasil claim saja ke SOL (token lain di wallet tidak disentuh). |
+| 🚪 **Exit / Exit & Sell** | Remove 100% + claim + close, opsional jual token posisi ke SOL via Jupiter. |
+| 🔄 **Withdraw & Add (Flip)** | Tarik satu sisi (token / SOL), tambah lagi di range yang sama dengan strategi pilihan. DLMM Pro: range dipotong di kolom aktif. |
+| 🤖 **Auto flip** | Flip otomatis tiap harga turun N bin dari flip terakhir. Harga naik tidak pernah memicu flip. |
+| 🖼️ **PnL Card** | Kartu bergambar: PnL, deposit, fee, durasi, strategi, bins + chart harga asli (candle, band range posisi, entry/exit). |
+| 🎨 **Background card** | Background terpisah untuk Win dan Lose, upload dari ⚙️ Settings. Auto kirim card saat exit bisa ON/OFF. |
+| 📕 **Close di luar bot** | Posisi ditutup lewat web Meteora → notif Telegram + dihapus dari daftar pantau. |
+| 👛 **Multi-wallet** | Import banyak wallet dari Telegram, pilih yang aktif. |
+| 🌐 **RPC rolling** | Simpan sampai 10 RPC; request digilir, RPC yang error / 429 diistirahatkan 30 detik. |
+| 🔔 **Alert out-of-range** | Notifikasi saat posisi keluar range. Hanya notifikasi, tidak ada auto-close. |
 
 ## Setup
 
 Butuh **Node.js ≥ 18**.
 
 ```bash
-git clone https://github.com/itsmepure/DLMM-manual-byPureXBT.git
-cd DLMM-manual-byPureXBT
-npm install        # postinstall menjalankan patch ESM untuk @meteora-ag/dlmm@1.9.4 (wajib, jangan dilewati)
+git clone https://github.com/Hylxaa/pengocok-dlmm.git
+cd pengocok-dlmm
+npm install            # postinstall menjalankan patch ESM @meteora-ag/dlmm (wajib)
 cp .env.example .env   # Windows: copy .env.example .env
 ```
 
-Isi `.env`:
+Isi `.env`, yang wajib cuma 2 baris:
 
 | Variabel | Wajib | Keterangan |
 |---|---|---|
 | `TELEGRAM_BOT_TOKEN` | ✅ | Buat bot di [@BotFather](https://t.me/BotFather) |
-| `TELEGRAM_CHAT_ID` | ✅ | Chat id Anda (cek via [@userinfobot](https://t.me/userinfobot)). Bot **hanya** merespons chat ini. |
-| `WALLET_PRIVATE_KEY` | ✅ | Secret key base58 wallet Solana |
-| `RPC_URL` | ✅ | RPC mainnet — disarankan RPC privat (Helius/Triton/dll) |
-| `HELIUS_API_KEY` | opsional | Tampilan balance lengkap + auto-swap butuh ini (ada fallback RPC untuk SOL/USDC) |
+| `TELEGRAM_CHAT_ID` | ✅ | Chat id Anda ([@userinfobot](https://t.me/userinfobot)). Bot **hanya** merespons chat ini. |
+| `TELEGRAM_ALLOWED_USER_IDS` | opsional | Untuk grup: user id yang boleh pakai bot (pisah koma) |
+| `HELIUS_API_KEY` | opsional | Tampilan balance lengkap |
 | `JUPITER_API_KEY` | opsional | API key Jupiter untuk swap |
+| `DRY_RUN` | opsional | `true` = simulasi, tidak ada transaksi dikirim |
+| `STORE_DIR` | opsional | Folder data (wallet, RPC, posisi, setting). Kosong = folder bot. |
 
 ## Menjalankan
 
@@ -46,51 +50,27 @@ Isi `.env`:
 npm start
 ```
 
-Kirim `/start` ke bot Anda di Telegram. Semua interaksi lewat tombol; command tersedia sebagai jalan pintas: `/menu` `/deploy` `/positions` `/balance` `/settings` `/cancel`.
+Lalu di Telegram:
 
-Untuk jalan 24/7: `pm2 start bot.js --name dlmm-bot` (atau NSSM / Task Scheduler di Windows).
+1. Kirim `/start` ke bot Anda.
+2. **🌐 RPC → Tambah RPC**: kirim URL RPC mainnet (`https://...`) atau API key Helius saja. Bot mengecek RPC sebelum menyimpan, pesan langsung dihapus dari chat.
+3. **👛 Wallet → Tambah wallet**: kirim secret key base58. Pesan berisi key langsung dihapus dari chat.
+4. Selesai. Paste CA token untuk deploy, atau buka 📊 Positions.
 
-Verifikasi tanpa transaksi:
+Untuk jalan 24/7: `pm2 start bot.js --name pengocok-dlmm` (atau systemd).
 
 ```bash
 npm test         # unit tests
-npm run smoke    # read-only: search pool + baca active bin dari mainnet
-```
-
-## Alur deploy
-
-1. Paste **CA/mint token** (atau tekan 🚀 Deploy dulu)
-2. Pilih pool — tombol menampilkan `nama | bin step | fee | TVL`
-3. Pilih strategi: **Spot** (rata), **Bid-Ask** (menumpuk di tepi), **Curve** (menumpuk di tengah)
-4. Pilih amount SOL (preset atau ketik manual)
-5. Pilih range (preset persen downside, atau ketik `bins_below bins_above` manual)
-6. Layar konfirmasi menampilkan harga aktif + cek saldo → ✅ Deploy
-
-Guard bawaan engine:
-- **Single-sided SOL** — deposit hanya sisi SOL di bawah harga aktif
-- Menolak range yang butuh **inisialisasi bin-array baru** (rent non-refundable ~0.07 SOL/array)
-- Slippage 10%; path khusus untuk range lebar >69 bins (extended position + add liquidity chunked)
-
-## Struktur
-
-```
-bot.js            entry: router, menu, balance, alert loop
-bot/              deploy flow, positions/claim/exit, settings, PnL card, formatter
-engine/dlmm.js    deploy / claim / close / active bin / search pools (Meteora SDK)
-engine/wallet.js  keypair, balances, swap Jupiter v2
-engine/pnl.js     PnL on-chain (getAllLbPairPositionsByUser)
-telegram.js       long polling, inline keyboard, sendPhoto
-store.js          positions.json & settings.json (atomic write)
-scripts/patch-anchor.js   patch ESM @meteora-ag/dlmm@1.9.4 (postinstall)
+npm run smoke    # read-only: cek pool + active bin dari mainnet
 ```
 
 ## Keamanan
 
-- **Jangan pernah commit `.env`** — sudah di `.gitignore`. Private key hanya hidup di mesin Anda.
-- Bot mengabaikan semua chat selain `TELEGRAM_CHAT_ID` (auto-register dimatikan).
-- Setiap aksi on-chain (deploy/claim/exit) wajib melewati tombol konfirmasi eksplisit.
-- Untuk grup: set `TELEGRAM_ALLOWED_USER_IDS` (comma-separated user id).
+- Wallet dan RPC disimpan di `STORE_DIR/wallets.json` dan `rpcs.json` (permission 0600), **tidak pernah** di repo. Semua file data sudah ada di `.gitignore`.
+- **Jangan pernah commit `.env` atau folder data.**
+- Bot mengabaikan semua chat selain `TELEGRAM_CHAT_ID`.
+- Setiap aksi on-chain (deploy / claim / exit / flip) lewat tombol konfirmasi.
 
 ## Disclaimer
 
-LP di DLMM berisiko: impermanent loss, token dump, posisi out-of-range. Gunakan dana yang siap Anda pertaruhkan. Software disediakan as-is tanpa jaminan apa pun. DYOR.
+LP di DLMM berisiko: impermanent loss, token dump, posisi out-of-range. Gunakan dana yang siap Anda pertaruhkan. Software disediakan as-is tanpa jaminan. DYOR.
