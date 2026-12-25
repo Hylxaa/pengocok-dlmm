@@ -1042,6 +1042,8 @@ export async function computeProPositions(walletAddress, { prices: getPrices, sy
       total_value_true_usd: r(valueUsd),
       total_value_sol: r(valueSol, 6),
       pnl_sol: r(pnlSol, 6),
+      pnl_pct_sol: r(pctSol, 2),
+      collected_fees_sol: r(clSol, 8),
       sol_price_usd: solUsd,
       collected_fees_usd: r(solMode ? clSol : clUsd),
       collected_fees_true_usd: r(clUsd),

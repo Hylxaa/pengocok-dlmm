@@ -246,6 +246,8 @@ function buildPosition(f, prices, solUsd, meteora, solMode) {
     total_value_true_usd: round(balancesUsd),
     total_value_sol:    round(balancesSol, 6),
     pnl_sol:            round(pnlSol, 6),
+    pnl_pct_sol:        round(pctSol, 2),
+    collected_fees_sol: round(claimedSol, 8),
     sol_price_usd:      solUsd ?? null,
     collected_fees_usd: round(solMode ? claimedSol : claimedUsd),
     collected_fees_true_usd: round(claimedUsd),

@@ -6,7 +6,7 @@ import { claimFeesPro, closePositionPro } from "../engine/dlmmPro.js";
 import { computePositions } from "../engine/pnl.js";
 import { getWallet, getConnection, swapToken, normalizeMint } from "../engine/wallet.js";
 import { PublicKey } from "@solana/web3.js";
-import { loadPositions, removePosition, addHistory, loadSettings } from "../store.js";
+import { loadPositions, removePosition, addHistory, loadSettings, saveSettings } from "../store.js";
 import { getSession, resetSession } from "./session.js";
 import { fmtUsd, shortAddr, solscanTx, solscanAccount, strategyLabel } from "./format.js";
 import { log } from "../logger.js";
@@ -76,38 +76,79 @@ const claimedUsd = (p) => num(p.collected_fees_true_usd ?? p.collected_fees_usd)
 const isPrivate = () => Boolean(getSession().data.privateMode);
 const money = (s) => (isPrivate() ? "•••" : s);
 
+// ─── Unit: USD or SOL ────────────────────────────────────────────
+// SOL view answers "am I up in SOL terms?": a position can be red in USD only because SOL
+// itself dropped, or green in USD while it lost SOL to IL. PnL SOL = value + withdrawn +
+// fees (all in SOL) − deposits in SOL at deposit time.
+
+export const currentUnit = () => (loadSettings().pnlUnit === "sol" ? "sol" : "usd");
+const valueSol = (p) => num(p.total_value_sol ?? (num(p.sol_price_usd) > 0 ? valueUsd(p) / num(p.sol_price_usd) : 0));
+const pnlSol = (p) => num(p.pnl_sol);
+const feesSol = (p) => num(p.unclaimed_fees_sol);
+const claimedSol = (p) => num(p.collected_fees_sol ?? (num(p.sol_price_usd) > 0 ? claimedUsd(p) / num(p.sol_price_usd) : 0));
+/** PnL % in SOL terms; derived from value and PnL when the engine did not provide it. */
+export function pnlPctSol(p) {
+  if (p.pnl_pct_sol != null && Number.isFinite(Number(p.pnl_pct_sol))) return num(p.pnl_pct_sol);
+  const basis = valueSol(p) - pnlSol(p);
+  return basis > 0 ? (pnlSol(p) / basis) * 100 : 0;
+}
+const solAmt = (v, dp = 4) => `${num(v) < 0 ? "-" : ""}${Math.abs(num(v)).toFixed(dp)} SOL`;
+const signedSol = (v) => `${num(v) > 0 ? "+" : ""}${solAmt(v)}`;
+
+/** Value / PnL / fees of one position in the chosen unit, plus the other unit for the ≈ line. */
+export function unitView(p, unit) {
+  if (unit === "sol") {
+    return {
+      value: solAmt(valueSol(p)), valueAlt: fmtUsd(valueUsd(p)),
+      pnl: signedSol(pnlSol(p)), pnlRaw: pnlSol(p), pct: pnlPctSol(p), pnlAlt: signedUsd(pnlUsd(p)),
+      fees: solAmt(feesSol(p)), feesAlt: fmtUsd(feesUsd(p)), claimed: solAmt(claimedSol(p)),
+    };
+  }
+  return {
+    // USD view keeps the exact format it always had.
+    value: fmtUsd(valueUsd(p)), valueAlt: `${trimSol(valueSol(p), 2)} SOL`,
+    pnl: signedUsd(pnlUsd(p)), pnlRaw: pnlUsd(p), pct: num(p.pnl_pct), pnlAlt: `${fixedSol(pnlSol(p))} SOL`,
+    fees: fmtUsd(feesUsd(p)), feesAlt: `${fixedSol(feesSol(p))} SOL`, claimed: fmtUsd(claimedUsd(p)),
+  };
+}
+
+// Shows the unit a tap switches TO: ◎ = SOL, $ = USD.
+const unitButton = (unit, cb) => ({ text: unit === "sol" ? "$" : "◎", callback_data: cb });
+
 // ─── List ────────────────────────────────────────────────────────
 
-export function listText(list, now = new Date()) {
+export function listText(list, now = new Date(), unit = currentUnit()) {
+  const sol = unit === "sol";
   const oor = list.filter((p) => p.in_range === false).length;
-  const totalValue = list.reduce((s, p) => s + valueUsd(p), 0);
-  const totalFees = list.reduce((s, p) => s + feesUsd(p), 0);
-  const totalPnl = list.reduce((s, p) => s + pnlUsd(p), 0);
+  const totalValue = list.reduce((s, p) => s + (sol ? valueSol(p) : valueUsd(p)), 0);
+  const totalFees = list.reduce((s, p) => s + (sol ? feesSol(p) : feesUsd(p)), 0);
+  const totalPnl = list.reduce((s, p) => s + (sol ? pnlSol(p) : pnlUsd(p)), 0);
   const basis = totalValue - totalPnl;
   const totalPct = basis > 0 ? (totalPnl / basis) * 100 : 0;
+  const amt = (v) => (sol ? solAmt(v) : fmtUsd(v));
   const lines = [
-    `📊 <b>Positions</b> · ${list.length} terbuka${oor ? ` · 🔴 ${oor} OOR` : ""}`,
+    `📊 <b>Positions</b> · ${list.length} terbuka${oor ? ` · 🔴 ${oor} OOR` : ""}${sol ? " · ◎ SOL" : ""}`,
     HEAVY,
-    ` ├ 💵 Value · <b>${money(fmtUsd(totalValue))}</b>`,
-    ` ├ 🧾 Fees · <b>${money(fmtUsd(totalFees))}</b>`,
-    ` └ ${totalPnl < 0 ? "📉" : "📈"} <b>${money(signedUsd(totalPnl))}</b> (${signedPct(totalPct)})`,
+    ` ├ 💵 Value · <b>${money(amt(totalValue))}</b>`,
+    ` ├ 🧾 Fees · <b>${money(amt(totalFees))}</b>`,
+    ` └ ${totalPnl < 0 ? "📉" : "📈"} <b>${money(sol ? signedSol(totalPnl) : signedUsd(totalPnl))}</b> (${signedPct(totalPct)})`,
     DOTTED,
   ];
   list.forEach((p, i) => {
-    const pct = num(p.pnl_pct);
-    const arrow = pct < 0 ? "▼" : "▲";
+    const u = unitView(p, unit);
+    const arrow = u.pct < 0 ? "▼" : "▲";
     lines.push(
-      `${p.in_range === false ? "🚨" : "🟢"} <b>${i + 1}. ${esc(positionName(p))}</b> · ${money(fmtUsd(valueUsd(p)))} · ${arrow} ${pct < 0 ? "-" : "+"}${Math.abs(Math.round(pct))}%`,
-      `   🧾 ${money(fmtUsd(feesUsd(p)))} · ⏱ ${formatAge(p.age_minutes)}`,
+      `${p.in_range === false ? "🚨" : "🟢"} <b>${i + 1}. ${esc(positionName(p))}</b> · ${money(u.value)} · ${arrow} ${u.pct < 0 ? "-" : "+"}${Math.abs(Math.round(u.pct))}%`,
+      `   🧾 ${money(u.fees)} · ⏱ ${formatAge(p.age_minutes)}`,
     );
   });
   lines.push(DOTTED, `🕐 <i>diperbarui ${updatedAt(now)}</i>`);
   return lines.join("\n");
 }
 
-export function listButtons(list) {
+export function listButtons(list, unit = currentUnit()) {
   const rows = list.map((p, i) => [{ text: `${i + 1}. ${positionName(p)}`, callback_data: `pos:v:${p.position}` }]);
-  rows.push([{ text: "🔄 Refresh", callback_data: "pos" }, { text: "🚀 Deploy", callback_data: "dep" }]);
+  rows.push([{ text: "🔄 Refresh", callback_data: "pos" }, unitButton(unit, "pos:u"), { text: "🚀 Deploy", callback_data: "dep" }]);
   rows.push(MENU_ROW);
   return rows;
 }
@@ -188,23 +229,21 @@ export function proDistribution(p) {
   return `<b>External</b> · On-chain distribution\n<pre>Ticks · liquidity (% of peak)\n${lines.join("\n")}</pre>`;
 }
 
-export function detailText(p, now = new Date()) {
-  const sol = num(p.sol_price_usd);
-  const asSol = (usd) => (sol > 0 ? usd / sol : 0);
-  const v = valueUsd(p), pnl = pnlUsd(p), fees = feesUsd(p);
+export function detailText(p, now = new Date(), unit = currentUnit()) {
+  const u = unitView(p, unit);
   const oor = p.in_range === false;
   const note = rangeNote(p);
-  const tail = [note, `💰 Fee terklaim · <b>${money(fmtUsd(claimedUsd(p)))}</b>`, `⏱ Umur · <b>${formatAge(p.age_minutes)}</b>`, `📌 ${shortAddr(p.position)}`].filter(Boolean);
+  const tail = [note, `💰 Fee terklaim · <b>${money(u.claimed)}</b>`, `⏱ Umur · <b>${formatAge(p.age_minutes)}</b>`, `📌 ${shortAddr(p.position)}`].filter(Boolean);
   const dist = isPro(p) ? proDistribution(p) : null;
   return [
-    `📊 <b>${esc(positionName(p))}</b>${p.strategy ? ` · ${esc(strategyLabel(p.strategy))}` : ""}`,
+    `📊 <b>${esc(positionName(p))}</b>${p.strategy ? ` · ${esc(strategyLabel(p.strategy))}` : ""}${unit === "sol" ? " · ◎ SOL" : ""}`,
     HEAVY,
-    `💵 Value · <b>${money(fmtUsd(v))}</b>`,
-    `   ≈ ${money(trimSol(p.total_value_sol ?? asSol(v), 2))} SOL`,
-    `${pnl < 0 ? "📉" : "📈"} PnL · <b>${money(signedUsd(pnl))}</b> (${signedPct(p.pnl_pct)})`,
-    `   ≈ ${money(fixedSol(p.pnl_sol ?? asSol(pnl)))} SOL`,
-    `🧾 Fees · <b>${money(fmtUsd(fees))}</b>`,
-    `   ≈ ${money(fixedSol(p.unclaimed_fees_sol ?? asSol(fees)))} SOL`,
+    `💵 Value · <b>${money(u.value)}</b>`,
+    `   ≈ ${money(u.valueAlt)}`,
+    `${u.pnlRaw < 0 ? "📉" : "📈"} PnL · <b>${money(u.pnl)}</b> (${signedPct(u.pct)})`,
+    `   ≈ ${money(u.pnlAlt)}`,
+    `🧾 Fees · <b>${money(u.fees)}</b>`,
+    `   ≈ ${money(u.feesAlt)}`,
     DASHED,
     ` ├ 📐 Bins: ${p.lower_bin ?? "?"} → ${p.upper_bin ?? "?"}`,
     ` ├ 🎚️ Active: ${p.active_bin ?? "?"}`,
@@ -220,7 +259,7 @@ export function detailText(p, now = new Date()) {
   ].join("\n");
 }
 
-export function detailButtons(p) {
+export function detailButtons(p, unit = currentUnit()) {
   const a = p.position;
   return [
     [{ text: "💸 Claim", callback_data: `pos:c:${a}` }],
@@ -228,7 +267,7 @@ export function detailButtons(p) {
     [{ text: "🔄 Reposition", callback_data: "pos:soon:repo" }, { text: "🔄 Flip", callback_data: "pos:soon:flip" }, { text: "More", callback_data: `flip:m:${a}` }],
     [{ text: "🎯 TP / SL", callback_data: "pos:soon:tpsl" }, { text: "🖼️ Card", callback_data: `pos:card:${a}` }, { text: isPrivate() ? "👁️ Show" : "🙈 Private", callback_data: `pos:priv:${a}` }],
     [{ text: "🌊 Meteora", url: `https://app.meteora.ag/${isPro(p) ? "dlmm-pro" : "dlmm"}/${p.pool}` }, { text: "🔍 Solscan", url: solscanAccount(a) }],
-    [{ text: "⬅️ List", callback_data: "pos" }, { text: "🔄 Refresh", callback_data: `pos:r:${a}` }],
+    [{ text: "⬅️ List", callback_data: "pos" }, unitButton(unit, `pos:u:${a}`), { text: "🔄 Refresh", callback_data: `pos:r:${a}` }],
   ];
 }
 
@@ -444,6 +483,17 @@ async function onCard(msg, a) {
   return null;
 }
 
+/** Flip USD <-> SOL (saved, so every Positions screen keeps it), redraw from the cached list. */
+async function onUnit(msg, a) {
+  const st = loadSettings();
+  st.pnlUnit = st.pnlUnit === "sol" ? "usd" : "sol";
+  saveSettings(st);
+  if (a) return showDetail(msg, a);
+  const cached = getSession().data.posList;
+  if (cached?.length) return editHtmlWithButtons(listText(cached), msg.messageId, listButtons(cached));
+  return showPositions(msg.messageId);
+}
+
 async function onPrivate(msg, a) {
   const s = getSession();
   s.data.privateMode = !s.data.privateMode;
@@ -469,6 +519,7 @@ export function registerPositionsFlow({ commandHandlers, callbackHandlers }) {
     { prefix: "pos:xsg", fn: (msg, a) => doExit(msg, a, true) },
     { prefix: "pos:card", fn: onCard },
     { prefix: "pos:priv", fn: onPrivate },
+    { prefix: "pos:u", fn: onUnit },
     { prefix: "pos:soon", fn: onSoon, answersCallback: true },
   );
 }

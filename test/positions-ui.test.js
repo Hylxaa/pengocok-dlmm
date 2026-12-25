@@ -29,7 +29,7 @@ test("list card matches the reference layout", () => {
   assert.equal(lines[7], "   🧾 $0.00 · ⏱ 1m");
   assert.equal(lines.at(-1), "🕐 <i>diperbarui 06:27:23 WIB</i>");
   const rows = pos.listButtons([P]).map((r) => r.map((b) => b.text));
-  assert.deepEqual(rows, [["1. INSTAR-SOL"], ["🔄 Refresh", "🚀 Deploy"], ["⬅️ Menu"]]);
+  assert.deepEqual(rows, [["1. INSTAR-SOL"], ["🔄 Refresh", "◎", "🚀 Deploy"], ["⬅️ Menu"]]);
 });
 
 test("detail card matches the reference layout", () => {
@@ -62,7 +62,7 @@ test("detail buttons match the reference layout and fit Telegram limits", () => 
   const rows = pos.detailButtons(P);
   assert.deepEqual(rows.map((r) => r.map((b) => b.text)), [
     ["💸 Claim"], ["🚪 Exit", "🚪 Exit & Sell"], ["🔄 Reposition", "🔄 Flip", "More"],
-    ["🎯 TP / SL", "🖼️ Card", "🙈 Private"], ["🌊 Meteora", "🔍 Solscan"], ["⬅️ List", "🔄 Refresh"],
+    ["🎯 TP / SL", "🖼️ Card", "🙈 Private"], ["🌊 Meteora", "🔍 Solscan"], ["⬅️ List", "◎", "🔄 Refresh"],
   ]);
   assert.equal(rows[2][2].callback_data, `flip:m:${A}`);
   assert.equal(rows[4][0].url, "https://app.meteora.ag/dlmm/AAdZBNZpGmfeHe98QM4wAmhahZ4STFvcpwbmC42Aca33");
@@ -82,4 +82,43 @@ test("age formatting", () => {
   assert.equal(pos.formatAge(0), "0m");
   assert.equal(pos.formatAge(75), "1h 15m");
   assert.equal(pos.formatAge(1500), "1d 1h");
+});
+
+test("SOL view: red in USD because SOL dropped, but green in SOL (IL check)", () => {
+  // deposited 10 SOL at $70; SOL now $61, position worth 10.2 SOL incl. fees -> up in SOL, down in USD
+  const p = { ...P, in_range: true, total_value_true_usd: 610.0, total_value_sol: 10.0, pnl_true_usd: -78.8, pnl_pct: -11.26,
+    pnl_sol: 0.2, pnl_pct_sol: 2.0, unclaimed_fees_true_usd: 12.2, unclaimed_fees_sol: 0.2, collected_fees_true_usd: 0, collected_fees_sol: 0, sol_price_usd: 61 };
+  const usd = pos.detailText(p, NOW, "usd").split("\n");
+  assert.ok(usd.includes("📉 PnL · <b>-$78.80</b> (-11.26%)"));
+  assert.ok(usd.includes("   ≈ 0.2000 SOL"), "USD view still shows the SOL line under PnL");
+  const sol = pos.detailText(p, NOW, "sol").split("\n");
+  assert.equal(sol[0], "📊 <b>INSTAR-SOL</b> · ◎ SOL");
+  assert.ok(sol.includes("💵 Value · <b>10.0000 SOL</b>"));
+  assert.ok(sol.includes("   ≈ $610.00"));
+  assert.ok(sol.includes("📈 PnL · <b>+0.2000 SOL</b> (+2.00%)"), "green in SOL terms");
+  assert.ok(sol.includes("   ≈ -$78.80"));
+  assert.ok(sol.includes("🧾 Fees · <b>0.2000 SOL</b>"));
+  assert.ok(sol.includes(" ├ 💰 Fee terklaim · <b>0.0000 SOL</b>"));
+  // list: totals and per-position % switch unit too
+  const lt = pos.listText([p], NOW, "sol").split("\n");
+  assert.equal(lt[0], "📊 <b>Positions</b> · 1 terbuka · ◎ SOL");
+  assert.equal(lt[2], " ├ 💵 Value · <b>10.0000 SOL</b>");
+  assert.equal(lt[4], " └ 📈 <b>+0.2000 SOL</b> (+2.04%)");
+  assert.equal(lt[6], "🟢 <b>1. INSTAR-SOL</b> · 10.0000 SOL · ▲ +2%");
+  // toggle button text + callbacks
+  assert.equal(pos.detailButtons(p, "sol").at(-1)[1].text, "$");
+  assert.equal(pos.detailButtons(p, "usd").at(-1)[1].callback_data, `pos:u:${A}`);
+  assert.equal(pos.listButtons([p], "sol")[1][1].callback_data, "pos:u");
+  // % in SOL derived when the engine did not send pnl_pct_sol
+  const { pnl_pct_sol, ...noPct } = p;
+  assert.equal(Math.round(pos.pnlPctSol(noPct) * 100) / 100, 2.04);
+});
+
+test("unit choice is saved and defaults to USD", async () => {
+  const { loadSettings, saveSettings } = await import("../store.js");
+  assert.equal(pos.currentUnit(), "usd");
+  const st = loadSettings(); st.pnlUnit = "sol"; saveSettings(st);
+  assert.equal(pos.currentUnit(), "sol");
+  st.pnlUnit = "usd"; saveSettings(st);
+  assert.equal(pos.currentUnit(), "usd");
 });

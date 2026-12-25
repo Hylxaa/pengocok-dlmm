@@ -25,6 +25,7 @@ const DEFAULT_SETTINGS = {
   ],
   autoPnlCard: true, // send the PnL image automatically when a position is closed
   binPresets: [20, 40, 69], // range presets in bins below the price (deploy panel)
+  pnlUnit: "usd", // 📊 Positions shows value / PnL / fees in "usd" or "sol" (toggle button)
 };
 
 function readJson(file, fallback) {
