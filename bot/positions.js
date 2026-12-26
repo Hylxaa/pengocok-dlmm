@@ -1,12 +1,12 @@
 // 📊 Positions: compact list + per-position detail card (opened by the bot or manually on Meteora).
 import { sendMessage, sendMessageWithButtons, sendHtmlWithButtons, editHtmlWithButtons, sendPhoto } from "../telegram.js";
 import { renderPnlCard, durationSince, fetchCandles, priceAt } from "./pnl-card.js";
-import { claimFees, closePosition } from "../engine/dlmm.js";
-import { claimFeesPro, closePositionPro } from "../engine/dlmmPro.js";
+import { claimFees, closePosition, repositionClassic } from "../engine/dlmm.js";
+import { claimFeesPro, closePositionPro, repositionPro } from "../engine/dlmmPro.js";
 import { computePositions } from "../engine/pnl.js";
 import { getWallet, getConnection, swapToken, normalizeMint } from "../engine/wallet.js";
 import { PublicKey } from "@solana/web3.js";
-import { loadPositions, removePosition, addHistory, loadSettings, saveSettings } from "../store.js";
+import { loadPositions, removePosition, addPosition, addHistory, loadSettings, saveSettings } from "../store.js";
 import { getSession, resetSession } from "./session.js";
 import { fmtUsd, shortAddr, solscanTx, solscanAccount, strategyLabel } from "./format.js";
 import { log } from "../logger.js";
@@ -264,7 +264,7 @@ export function detailButtons(p, unit = currentUnit()) {
   return [
     [{ text: "💸 Claim", callback_data: `pos:c:${a}` }],
     [{ text: "🚪 Exit", callback_data: `pos:x:${a}` }, { text: "🚪 Exit & Sell", callback_data: `pos:xs:${a}` }],
-    [{ text: "🔄 Reposition", callback_data: "pos:soon:repo" }, { text: "🔄 Flip", callback_data: "pos:soon:flip" }, { text: "More", callback_data: `flip:m:${a}` }],
+    [{ text: "🔄 Reposition", callback_data: `pos:rp:${a}` }, { text: "🔄 Flip", callback_data: "pos:soon:flip" }, { text: "More", callback_data: `flip:m:${a}` }],
     [{ text: "🎯 TP / SL", callback_data: "pos:soon:tpsl" }, { text: "🖼️ Card", callback_data: `pos:card:${a}` }, { text: isPrivate() ? "👁️ Show" : "🙈 Private", callback_data: `pos:priv:${a}` }],
     [{ text: "🌊 Meteora", url: `https://app.meteora.ag/${isPro(p) ? "dlmm-pro" : "dlmm"}/${p.pool}` }, { text: "🔍 Solscan", url: solscanAccount(a) }],
     [{ text: "⬅️ List", callback_data: "pos" }, unitButton(unit, `pos:u:${a}`), { text: "🔄 Refresh", callback_data: `pos:r:${a}` }],
@@ -510,6 +510,83 @@ async function onPrivate(msg, a) {
   return showDetail(msg, a);
 }
 
+// ─── Reposition ──────────────────────────────────────────────────
+// Out of range only: exit fully, then reopen around the current price with what came out,
+// same width and strategy. Price above the range (all SOL) → below price; price below the
+// range (all token) → above price. Nothing is sold.
+
+const repoBusy = new Set();
+
+/** Plain-language side for the confirm screen. */
+export function repositionSummary(p, strategy) {
+  if (p.in_range === true) return null;
+  const pro = p.kind === "pro" && Number.isFinite(p.active_tick);
+  const above = pro ? Number(p.active_tick) >= Number(p.upper_tick) : Number(p.active_bin) > Number(p.upper_bin);
+  const below = pro ? Number(p.active_tick) < Number(p.lower_tick) : Number(p.active_bin) < Number(p.lower_bin);
+  if (!above && !below) return null;
+  return {
+    side: above ? "y" : "x",
+    text: above
+      ? "Harga naik lewat range, isinya SOL. Posisi ditutup lalu dibuka lagi di BAWAH harga sekarang."
+      : "Harga turun lewat range, isinya token. Posisi ditutup lalu dibuka lagi di ATAS harga sekarang (token tidak dijual).",
+    strategy: strategy || "spot",
+  };
+}
+
+async function confirmReposition(msg, a) {
+  const p = await findPosition(a, true);
+  if (!p) return showPositions(msg.messageId);
+  const strategy = await detectStrategy(p).catch(() => null);
+  const sum = repositionSummary(p, strategy);
+  if (!sum) {
+    return editHtmlWithButtons(`🔄 <b>Reposition ${esc(positionName(p))}</b>\nPosisi masih in range, belum perlu dipindah.`, msg.messageId, [[{ text: "⬅️ Kembali", callback_data: `pos:v:${a}` }]]);
+  }
+  return editHtmlWithButtons([
+    `🔄 <b>Reposition ${esc(positionName(p))}?</b>`,
+    esc(sum.text),
+    `Lebar range sama, strategi ${esc(strategyLabel(sum.strategy))}.`,
+  ].join("\n"), msg.messageId, [[{ text: "✅ Reposition", callback_data: `pos:rpg:${a}` }, ...backTo(a)]]);
+}
+
+async function doReposition(msg, a) {
+  if (repoBusy.has(a)) return sendMessage("⏳ Reposition posisi ini masih berjalan.");
+  const p = await findPosition(a, true);
+  if (!p) return showPositions(msg.messageId);
+  repoBusy.add(a);
+  try {
+    await editHtmlWithButtons("⏳ Reposition berjalan…", msg.messageId, []);
+    const strategy = await detectStrategy(p).catch(() => null);
+    const res = await (isPro(p) ? repositionPro : repositionClassic)({ position_address: p.position, pool_address: p.pool, strategy, pool_name: positionName(p) });
+    if (res.dry_run) return sendMessageWithButtons("🧪 DRY RUN · reposition tidak dikirim.", [MENU_ROW]);
+    const oldTxs = (res.close_txs || []).map(solscanTx);
+    if (!res.success) {
+      if (res.close_txs?.length) {
+        // The old position is gone: forget it like an exit.
+        removePosition(p.position); removeAutoCfg(p.position); forgetWatched(p.position);
+        const tail = res.uncertain ? "Cek 📊 Positions sebelum coba lagi." : "Aset hasil exit ada di wallet, belum ada posisi baru.";
+        return sendMessageWithButtons([`⚠️ Posisi lama sudah ditutup, tapi posisi baru gagal dibuka: ${res.error}`, tail, ...oldTxs].join("\n"), [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
+      }
+      return sendMessageWithButtons(`❌ Reposition gagal: ${res.error}`, [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
+    }
+    removePosition(p.position); removeAutoCfg(p.position); forgetWatched(p.position);
+    const d = res.deploy;
+    addPosition({
+      position: res.position, pool: p.pool, pool_name: positionName(p), kind: isPro(p) ? "pro" : "dlmm",
+      strategy: res.strategy, amount_sol: res.side === "y" ? Number(res.amount_raw) / 1e9 : null,
+      min_bin: d.bin_range.min, max_bin: d.bin_range.max, opened_at: new Date().toISOString(), alerted: false,
+    });
+    resetSession();
+    return sendMessageWithButtons([
+      `✅ Reposition ${positionName(p)}`,
+      res.side === "y" ? "SOL dipasang lagi di bawah harga." : "Token dipasang lagi di atas harga.",
+      `Posisi baru: ${res.position}`,
+      ...oldTxs, ...(d.txs || []).map(solscanTx),
+    ].join("\n"), [[{ text: "📊 Lihat posisi", callback_data: `pos:r:${res.position}` }], MENU_ROW]);
+  } finally {
+    repoBusy.delete(a);
+  }
+}
+
 function onSoon(msg, key) {
   return { toast: `🚧 ${SOON[key] || "Fitur ini"} belum tersedia` };
 }
@@ -531,5 +608,7 @@ export function registerPositionsFlow({ commandHandlers, callbackHandlers }) {
     { prefix: "pos:priv", fn: onPrivate },
     { prefix: "pos:u", fn: onUnit },
     { prefix: "pos:soon", fn: onSoon, answersCallback: true },
+    { prefix: "pos:rp", fn: confirmReposition },
+    { prefix: "pos:rpg", fn: doReposition },
   );
 }

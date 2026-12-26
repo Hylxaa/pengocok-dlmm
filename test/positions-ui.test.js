@@ -141,3 +141,21 @@ test("PnL card follows the ◎ / $ mode: SOL values, SOL win/lose, SOL %", async
   assert.equal(u.pnlPct, -11.26);
   assert.equal(u.pnlUsd, -78.8);
 });
+
+test("Reposition button opens the reposition flow, not the 'soon' toast", () => {
+  const rows = pos.detailButtons(P);
+  assert.equal(rows[2][0].callback_data, `pos:rp:${A}`);
+});
+
+test("reposition side: above range = SOL goes below price, below range = token goes above", () => {
+  assert.equal(pos.repositionSummary({ active_bin: -520, lower_bin: -599, upper_bin: -530 }, "bid_ask").side, "y");
+  assert.equal(pos.repositionSummary({ active_bin: -610, lower_bin: -599, upper_bin: -530 }, null).side, "x");
+  assert.equal(pos.repositionSummary({ active_bin: -610, lower_bin: -599, upper_bin: -530 }, null).strategy, "spot");
+  assert.equal(pos.repositionSummary({ active_bin: -560, lower_bin: -599, upper_bin: -530 }), null, "in range: nothing to do");
+});
+
+test("reposition summary follows the Positions in-range flag (Pro edge column = in range)", () => {
+  assert.equal(pos.repositionSummary({ kind: "pro", in_range: true, active_tick: -51000, lower_tick: -53248, upper_tick: -51200 }), null);
+  assert.equal(pos.repositionSummary({ kind: "pro", in_range: false, active_tick: -50000, lower_tick: -53248, upper_tick: -51200 }).side, "y");
+  assert.equal(pos.repositionSummary({ kind: "pro", in_range: false, active_tick: -54000, lower_tick: -53248, upper_tick: -51200 }).side, "x");
+});

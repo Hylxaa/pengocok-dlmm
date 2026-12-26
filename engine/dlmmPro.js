@@ -663,12 +663,18 @@ export async function retryOnPriceMove(once, { attempts = DEPLOY_ATTEMPTS, delay
  * the range between quote and send (ExceededSlippage), it re-quotes and tries again.
  * Only when one transaction is too big does it fall back to open, then add.
  */
-export async function deployPositionPro({ pool_address, amount_sol, strategy, downside_pct, bins_below, pool_name }) {
+export async function deployPositionPro({ pool_address, amount_sol, strategy, downside_pct, bins_below, pool_name, conn: given, side = "y", amount_raw, ticks }) {
   if (!STRATEGY_TYPES[strategy]) return { success: false, error: `Strategy tidak valid: ${strategy}` };
+  // Reposition passes its own connection (slot floor of the close), the side ("x" = token
+  // above price), the raw amount that came out and a tick range builder.
+  const raw = amount_raw != null ? BigInt(amount_raw) : null;
   const amount = Number(amount_sol);
-  if (!(amount > 0)) return { success: false, error: "Amount SOL harus > 0" };
-  const conn = getPinnedConnection(); // one RPC for the whole operation
-  const lamports = BigInt(Math.floor(amount * 1e9));
+  if (raw == null && !(amount > 0)) return { success: false, error: "Amount SOL harus > 0" };
+  if (raw != null && raw <= 0n) return { success: false, error: "Amount harus > 0" };
+  const conn = given || getPinnedConnection(); // one RPC for the whole operation
+  const lamports = raw ?? BigInt(Math.floor(amount * 1e9));
+  const ax = side === "x" ? lamports : 0n;
+  const ay = side === "x" ? 0n : lamports;
   const sigs = [];
   try {
     const s = await proSdk();
@@ -685,20 +691,20 @@ export async function deployPositionPro({ pool_address, amount_sol, strategy, do
     // Range, Meteora layers and liquidity multiplier from one pool snapshot.
     const quote = (pool) => {
       const sp = pool.tickSpacing;
-      const r = proDeployRange({ cur: pool.tickCurrentId, spacing: sp, downside_pct, columns: bins_below });
-      const ranges = meteoraProLayers({ strategy, pool: { tickCurrentId: pool.tickCurrentId, tickSpacing: sp, sqrtPrice: pool.sqrtPrice }, lower: r.lower, upper: r.upper, sqrtAt });
+      const r = ticks ? ticks(pool) : proDeployRange({ cur: pool.tickCurrentId, spacing: sp, downside_pct, columns: bins_below });
+      const ranges = meteoraProLayers({ strategy, pool: { tickCurrentId: pool.tickCurrentId, tickSpacing: sp, sqrtPrice: pool.sqrtPrice }, lower: r.lower, upper: r.upper, sqrtAt, side });
       if (ranges.length > MAX_SLOTS) throw new Error(`Butuh ${ranges.length} range, maks ${MAX_SLOTS}: persempit range`);
       const multiplier = s.multiplierFromAmounts({
         ranges, tickSpacing: sp, currentTickId: pool.tickCurrentId, currentSqrtPrice: pool.sqrtPrice,
-        amountX: bn(0n), amountY: bn(lamports), mintX, mintY, epoch,
+        amountX: bn(ax), amountY: bn(ay), mintX, mintY, epoch,
       });
       if (multiplier.isZero()) throw new Error("Jumlah terlalu kecil untuk strategi ini");
       return { pool, sp, r, ranges, multiplier };
     };
     const summaryOf = (q) => ({
       pool: pool_address, pool_name, strategy, amount_sol: amount,
-      ticks: [q.r.lower, q.r.upper], columns: q.r.columns, ranges: q.ranges.length, spacing: q.sp,
-      downside_pct: proPctForColumns(q.r.columns, q.sp),
+      ticks: [q.r.lower, q.r.upper], columns: q.r.columns ?? (q.r.upper - q.r.lower) / q.sp, ranges: q.ranges.length, spacing: q.sp,
+      downside_pct: proPctForColumns(q.r.columns ?? (q.r.upper - q.r.lower) / q.sp, q.sp),
     });
     if (process.env.DRY_RUN === "true") return { success: true, dry_run: true, would_deploy: summaryOf(quote(first)), message: "DRY RUN — no transaction sent" };
 
@@ -711,7 +717,7 @@ export async function deployPositionPro({ pool_address, amount_sol, strategy, do
       const nft = Keypair.generate();
       const tickRanges = q.ranges.map((x) => range(x.tickLowerId, x.tickUpperId));
       const st = { poolPk, nftMint: nft.publicKey, pool: q.pool, tokenXProgram, tokenYProgram };
-      const byWeight = s.encodeAddLiquidityByWeight({ ranges: q.ranges, maxAmountX: bn(0n), maxAmountY: bn(lamports), multiplier: q.multiplier });
+      const byWeight = s.encodeAddLiquidityByWeight({ ranges: q.ranges, maxAmountX: bn(ax), maxAmountY: bn(ay), multiplier: q.multiplier });
       byWeight.expectedLayoutVersion = null;
       const open = await c.position.openPosition({ pool: poolPk, owner: me, payer: me, nftMint: nft.publicKey, tickRanges });
       Object.assign(open, { client: c, poolPk, tickRanges });
@@ -748,7 +754,7 @@ export async function deployPositionPro({ pool_address, amount_sol, strategy, do
   } catch (e) {
     log("deploy_pro_error", e.message);
     const error = isPriceMoved(e) && !e.positionLeftOpen
-      ? `Harga lagi gerak cepat masuk range, ${DEPLOY_ATTEMPTS}x quote ulang tetap kalah cepat. Tidak ada posisi yang terbuka, SOL tetap di wallet. Coba lagi, atau pakai range yang mulai lebih jauh dari harga.`
+      ? `Harga lagi gerak cepat masuk range, ${DEPLOY_ATTEMPTS}x quote ulang tetap kalah cepat. Tidak ada posisi yang terbuka, ${side === "x" ? "token" : "SOL"} tetap di wallet. Coba lagi, atau pakai range yang mulai lebih jauh dari harga.`
       : e.message;
     return { success: false, error, txs: sigs, partial: !!e.positionLeftOpen };
   }
@@ -1084,4 +1090,81 @@ export async function computeProPositions(walletAddress, { prices: getPrices, sy
     });
   }
   return out;
+}
+
+// ─── Reposition (close, then reopen around the current price) ─────
+
+/**
+ * Where a reposition puts the funds, given which side of the old range price is on.
+ * Price above the range: the position holds only SOL → reopen below price ("y").
+ * Price below the range: only token → reopen above price ("x"). Width stays the same.
+ * Returns null while price is still inside the range (nothing to reposition).
+ */
+export function repositionSide({ active, lower, upper }) {
+  if (active > upper) return "y";
+  if (active < lower) return "x";
+  return null;
+}
+
+/** Pro tick range of `columns` columns next to price on `side` ("y" below, "x" above). */
+export function proRepositionTicks({ cur, spacing, columns, side }) {
+  const n = Math.max(1, Math.round(columns));
+  const f = floorTo(cur, spacing);
+  return side === "x" ? { lower: f + spacing, upper: f + spacing + n * spacing, columns: n } : { lower: f - n * spacing, upper: f, columns: n };
+}
+
+/**
+ * Reposition a Pro position: exit it fully (withdraw + claim + close), then deploy what came
+ * out on the side price left it on, with the same width (columns) and strategy. One pinned
+ * connection with a slot floor, so the deploy reads the balance after the close.
+ * If the close lands but the new deploy fails, `partial` = funds are in the wallet, no position.
+ */
+export async function repositionPro({ position_address, pool_address, strategy, pool_name }) {
+  const conn = getPinnedConnection();
+  let st;
+  try {
+    st = await readState(pool_address, position_address, conn);
+  } catch (e) {
+    return { success: false, error: e.message, position_missing: isPositionMissing(e.message) };
+  }
+  const funded = st.slots.filter((x) => x.unlocked > 0n || x.locked > 0n);
+  if (!funded.length) return { success: false, error: "Posisi kosong, tidak ada yang dipindah." };
+  if (st.pool.tokenYMint.toBase58() !== SOL_MINT) return { success: false, error: "Reposition Pro cuma untuk pool XXX-SOL." };
+  const lower = Math.min(...funded.map((x) => x.lower));
+  const upper = Math.max(...funded.map((x) => x.upper));
+  const sp = st.spacing;
+  const col = floorTo(st.cur, sp);
+  // Same in-range rule as the Positions screen: the column touching either edge still counts.
+  const side = col > upper ? "y" : col + sp < lower ? "x" : null;
+  if (!side) return { success: false, error: "Posisi masih in range, tidak perlu reposition." };
+  const columns = (upper - lower) / sp;
+  const strat = STRATEGY_TYPES[strategy] ? strategy : "spot";
+  const plan = { kind: "pro", side, columns, strategy: strat, old_range: [lower, upper] };
+  if (process.env.DRY_RUN === "true") return { success: true, dry_run: true, plan };
+
+  const wallet = getActiveKeypair();
+  const me = wallet.publicKey;
+  const before = await walletAmounts(conn, me, st);
+  const close = await closePositionPro({ position_address, pool_address, conn });
+  if (!close.success) return { success: false, error: `Exit gagal: ${close.error}`, plan };
+  const after = await walletAmounts(conn, me, st);
+  // SOL side: keep rent + fees free in the wallet (the new position pays its own rent).
+  let amount = side === "x" ? after.x - before.x : after.lamports - before.lamports;
+  if (side === "y") {
+    const free = after.lamports - RENT_RESERVE - 40_000_000n; // ~0.04 SOL for the new NFT/slots
+    if (amount > free) amount = free;
+  }
+  if (amount <= 0n) {
+    return { success: false, partial: true, error: "Posisi lama sudah ditutup, tapi saldo hasil exit tidak terbaca. Aset ada di wallet.", close_txs: close.close_txs, plan };
+  }
+  const dep = await deployPositionPro({
+    pool_address, strategy: strat, pool_name, conn, side, amount_raw: amount,
+    ticks: (pool) => proRepositionTicks({ cur: pool.tickCurrentId, spacing: pool.tickSpacing, columns, side }),
+  });
+  if (!dep.success) {
+    log("reposition_pro_error", `close ok, deploy gagal: ${dep.error}`);
+    return { success: false, partial: !dep.partial, uncertain: !!dep.partial, error: dep.error, close_txs: close.close_txs, plan };
+  }
+  log("reposition_pro", `${position_address.slice(0, 8)} -> ${dep.position.slice(0, 8)} side ${side} ${strat} ${columns} kolom`);
+  return { success: true, kind: "pro", plan, side, strategy: strat, amount_raw: amount, close_txs: close.close_txs, deploy: dep, position: dep.position };
 }

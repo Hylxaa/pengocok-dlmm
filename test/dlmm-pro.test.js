@@ -60,3 +60,17 @@ test("Pro token flip carries the token fees its withdraw claims (only the taken 
   assert.equal(takenFeeX(slots, []), 0n);
   assert.equal(takenFeeX(undefined, [0]), 0n);
 });
+
+test("reposition ranges keep the width and sit next to the price on the right side", async () => {
+  const { repositionSide, proRepositionTicks } = await import("../engine/dlmmPro.js");
+  const { classicRepositionBins } = await import("../engine/dlmm.js");
+  assert.equal(repositionSide({ active: 10, lower: 0, upper: 9 }), "y");
+  assert.equal(repositionSide({ active: -1, lower: 0, upper: 9 }), "x");
+  assert.equal(repositionSide({ active: 5, lower: 0, upper: 9 }), null);
+  // Pro, spacing 256, price tick -51000 (column -200): 8 columns
+  assert.deepEqual(proRepositionTicks({ cur: -51000, spacing: 256, columns: 8, side: "y" }), { lower: -53248, upper: -51200, columns: 8 });
+  assert.deepEqual(proRepositionTicks({ cur: -51000, spacing: 256, columns: 8, side: "x" }), { lower: -50944, upper: -48896, columns: 8 });
+  // Classic: 30 bins, active 100
+  assert.deepEqual(classicRepositionBins({ active: 100, bins: 30, side: "y" }), { min: 71, max: 100 });
+  assert.deepEqual(classicRepositionBins({ active: 100, bins: 30, side: "x" }), { min: 101, max: 130 });
+});

@@ -589,7 +589,7 @@ export async function claimFees({ position_address, pool_address }) {
 }
 
 // ─── Close Position ────────────────────────────────────────────
-export async function closePosition({ position_address, pool_address }) {
+export async function closePosition({ position_address, pool_address, conn: given }) {
   position_address = normalizeMint(position_address);
   pool_address = normalizeMint(pool_address);
   if (process.env.DRY_RUN === "true") {
@@ -601,7 +601,7 @@ export async function closePosition({ position_address, pool_address }) {
     const wallet = getWallet();
 
     poolCache.delete(pool_address);
-    const conn = getPinnedConnection(); // one RPC for claim + remove + close
+    const conn = given || getPinnedConnection(); // one RPC for claim + remove + close
     const pool = await poolOn(conn, pool_address);
     const positionPubKey = new PublicKey(position_address);
     const claimTxHashes = [];
@@ -822,5 +822,145 @@ export async function withdrawAndAdd({ pool_address, position_address, side, str
   } catch (e) {
     log("flip_error", e.message);
     return { success: false, error: e.message, partial: removeTxs.length > 0 && addTxs.length === 0, remove_txs: removeTxs, add_txs: addTxs, plan };
+  }
+}
+
+// ─── Reposition (close, then reopen around the current price) ─────
+
+/**
+ * Classic DLMM bin range for a reposition: same number of bins, next to the active bin.
+ * side "y" (only SOL left, price went above): bins up to active - 1... like a fresh SOL deploy,
+ * which ends at the active bin. side "x" (only token, price went below): from active + 1 up.
+ */
+export function classicRepositionBins({ active, bins, side }) {
+  const n = Math.max(1, Math.round(bins));
+  return side === "x" ? { min: active + 1, max: active + n } : { min: active - n + 1, max: active };
+}
+
+/**
+ * Reposition a classic position: full exit (remove + claim + close), then reopen with what
+ * came out, same bin count and strategy, on the side the price left it on. One pinned
+ * connection with a slot floor, so the reopen reads the balance after the close.
+ */
+export async function repositionClassic({ position_address, pool_address, strategy, pool_name }) {
+  const { StrategyType } = await getDLMM();
+  const strat = { spot: "spot", curve: "curve", bid_ask: "bid_ask" }[strategy] || "spot";
+  const strategyType = { spot: StrategyType.Spot, curve: StrategyType.Curve, bid_ask: StrategyType.BidAsk }[strat];
+  pool_address = normalizeMint(pool_address);
+  const conn = getPinnedConnection();
+  let pool, pos;
+  try {
+    pool = await poolOn(conn, pool_address);
+    pos = await pool.getPosition(new PublicKey(position_address));
+  } catch (e) {
+    return { success: false, error: e.message, position_missing: /not found|Account does not exist|discriminator/i.test(e.message) };
+  }
+  const data = pos.positionData;
+  const lower = data?.lowerBinId, upper = data?.upperBinId;
+  if (!Number.isFinite(lower) || !Number.isFinite(upper)) return { success: false, error: "Range posisi tidak terbaca." };
+  if (pool.lbPair.tokenYMint.toString() !== "So11111111111111111111111111111111111111112") return { success: false, error: "Reposition cuma untuk pool XXX-SOL." };
+  const active = (await pool.getActiveBin()).binId;
+  const side = active > upper ? "y" : active < lower ? "x" : null;
+  if (!side) return { success: false, error: "Posisi masih in range, tidak perlu reposition." };
+  const bins = upper - lower + 1;
+  const plan = { kind: "dlmm", side, bins, strategy: strat, old_range: [lower, upper] };
+  if (process.env.DRY_RUN === "true") return { success: true, dry_run: true, plan };
+
+  const wallet = getWallet();
+  const me = wallet.publicKey;
+  const mintX = pool.lbPair.tokenXMint;
+  const tokenX = async () => {
+    const r = await conn.getTokenAccountsByOwner(me, { mint: mintX }, "confirmed");
+    return r.value.reduce((t, a) => t + a.account.data.readBigUInt64LE(64), 0n);
+  };
+  const before = side === "x" ? await tokenX() : BigInt(await conn.getBalance(me, "confirmed"));
+  const close = await closePosition({ position_address, pool_address, conn });
+  if (!close.success) return { success: false, error: `Exit gagal: ${close.error}`, plan };
+  const afterLamports = BigInt(await conn.getBalance(me, "confirmed"));
+  let amount = side === "x" ? (await tokenX()) - before : afterLamports - before;
+  if (side === "y") {
+    const free = afterLamports - 100_000_000n; // keep ~0.1 SOL for position + bin rent and fees
+    if (amount > free) amount = free;
+  }
+  if (amount <= 0n) {
+    return { success: false, partial: true, error: "Posisi lama sudah ditutup, tapi saldo hasil exit tidak terbaca. Aset ada di wallet.", close_txs: close.txs, plan };
+  }
+
+  try {
+    const fresh = await poolOn(conn, pool_address);
+    const act = (await fresh.getActiveBin()).binId;
+    const r = classicRepositionBins({ active: act, bins, side });
+    await assertRangeDoesNotRequireBinArrayInitialization(fresh, r.min, r.max);
+    const newPos = Keypair.generate();
+    const txs = [];
+    const totalXAmount = new BN(side === "x" ? amount.toString() : "0");
+    const totalYAmount = new BN(side === "y" ? amount.toString() : "0");
+    const strategyArg = { minBinId: r.min, maxBinId: r.max, strategyType, singleSidedX: side === "x" };
+    const uncertain = (e) => {
+      if (!/Simulation failed|simulation failed/.test(e?.message || "")) {
+        e.uncertain = true;
+        e.message = `${e.message}\nStatus transaksi belum pasti, posisi ${newPos.publicKey.toString()} mungkin sudah terbuka. Cek 📊 Positions.`;
+      }
+      return e;
+    };
+    if (bins <= 69) {
+      const tx = await fresh.initializePositionAndAddLiquidityByStrategy({
+        positionPubKey: newPos.publicKey, user: me, totalXAmount, totalYAmount, strategy: strategyArg, slippage: 1000,
+      });
+      try {
+        txs.push(await sendAndConfirmTransaction(conn, tx, [wallet, newPos]));
+      } catch (e) {
+        throw uncertain(e);
+      }
+    } else {
+      // Wide range: same path as a wide deploy (create empty, then chunked adds).
+      const created = await fresh.createExtendedEmptyPosition(r.min, r.max, newPos.publicKey, me);
+      const createTxs = Array.isArray(created) ? created : [created];
+      for (let i = 0; i < createTxs.length; i++) {
+        try {
+          txs.push(await sendAndConfirmTransaction(conn, createTxs[i], i === 0 ? [wallet, newPos] : [wallet]));
+        } catch (e) {
+          throw i > 0 ? Object.assign(e, { uncertain: true, message: `${e.message}\nPosisi ${newPos.publicKey.toString()} sudah terbuka sebagian. Cek 📊 Positions.` }) : uncertain(e);
+        }
+      }
+      let added = 0;
+      try {
+        const createSlot = await slotOf(conn, txs.at(-1));
+        await waitForOwner(conn, newPos.publicKey, fresh.program.programId);
+        const adds = await fresh.addLiquidityByStrategyChunkable({
+          positionPubKey: newPos.publicKey, user: me, totalXAmount, totalYAmount, strategy: strategyArg, slippage: 10,
+        });
+        for (const t of Array.isArray(adds) ? adds : [adds]) {
+          txs.push(await sendRetryVisible(conn, t, [wallet], { minContextSlot: createSlot }));
+          added++;
+        }
+      } catch (addErr) {
+        if (added === 0) {
+          // Empty position: close it right away (rent back), funds stay in the wallet.
+          try {
+            const p2 = await poolOn(conn, pool_address);
+            const closeTx = await p2.closePositionIfEmpty({ owner: me, position: await p2.getPosition(newPos.publicKey) });
+            await sendAndConfirmTransaction(conn, closeTx, [wallet]);
+            addErr.message = `${addErr.message}\nPosisi baru yang kosong sudah ditutup otomatis.`;
+          } catch (ce) {
+            addErr.uncertain = true;
+            addErr.message = `${addErr.message}\nPosisi baru ${newPos.publicKey.toString()} kosong dan gagal ditutup. Cek 📊 Positions.`;
+          }
+        } else {
+          addErr.uncertain = true;
+          addErr.message = `${addErr.message}\nPosisi baru ${newPos.publicKey.toString()} terisi sebagian. Cek 📊 Positions.`;
+        }
+        throw addErr;
+      }
+    }
+    log("reposition", `${position_address.slice(0, 8)} -> ${newPos.publicKey.toString().slice(0, 8)} side ${side} ${strat} bins ${r.min}..${r.max}`);
+    return {
+      success: true, kind: "dlmm", plan, side, strategy: strat, amount_raw: amount, close_txs: close.txs,
+      position: newPos.publicKey.toString(),
+      deploy: { position: newPos.publicKey.toString(), pool: pool_address, pool_name, txs, bin_range: { min: r.min, max: r.max, active: act } },
+    };
+  } catch (e) {
+    log("reposition_error", `close ok, deploy gagal: ${e.message}`);
+    return { success: false, partial: !e.uncertain, uncertain: !!e.uncertain, error: e.message, close_txs: close.txs, plan };
   }
 }
