@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { planProFlip, removableSlots, floorTo } from "../engine/dlmmPro.js";
+import { planProFlip, removableSlots, floorTo, takenFeeX } from "../engine/dlmmPro.js";
 
 const slot = (index, lower, upper, unlocked = 100n, locked = 0n) => ({ index, lower, upper, unlocked, locked });
 
@@ -48,4 +48,15 @@ test("removable slots: emptied + old empty ones, keep at least one slot", () => 
   const slots = [slot(0, 0, 10), slot(1, 10, 20, 0n), slot(2, 20, 30)];
   assert.deepEqual(removableSlots([slots[0]], 3, slots), [0, 1]);
   assert.deepEqual(removableSlots(slots, 3, slots), [0, 1]);
+});
+
+test("Pro token flip carries the token fees its withdraw claims (only the taken slots)", () => {
+  const slots = [
+    { index: 0, feeX: { toString: () => "11863207477" }, feeY: 1n },
+    { index: 1, feeX: 500n, feeY: 0n },
+    { index: 2, feeX: 900n, feeY: 0n }, // not taken: stays in the position
+  ];
+  assert.equal(takenFeeX(slots, [0, 1]), 11863207977n);
+  assert.equal(takenFeeX(slots, []), 0n);
+  assert.equal(takenFeeX(undefined, [0]), 0n);
 });

@@ -89,6 +89,12 @@ export function planProFlip(slots, cur, spacing, side) {
   return { take, keep: [...keepMap.values()], target, active: [f, c] };
 }
 
+/** Token (X) fees pending on the slots a flip takes; they are claimed by the withdraw. */
+export function takenFeeX(slots, takeIdx) {
+  const take = new Set(takeIdx);
+  return (slots || []).reduce((sum, s) => (take.has(s.index) ? sum + big(s.feeX) : sum), 0n);
+}
+
 /**
  * Slots a flip can drop: the emptied ones plus slots that were already empty (old leftovers),
  * so the position does not run out of its 45 slots. At least one slot must stay.
@@ -299,6 +305,20 @@ export async function planWithdrawAddPro({ pool_address, position_address, side,
     amountRaw -= side === "token" ? a.x : a.y;
   }
   if (amountRaw < 0n) amountRaw = 0n;
+  // The withdraw also claims the taken slots' pending fees (a slot can only be dropped once
+  // its fees are claimed). On a token flip those claimed token fees ride along upward, so
+  // nothing is left behind in the wallet.
+  let feeRaw = 0n;
+  if (side === "token" && plan.take.length) {
+    try {
+      const idx = plan.take.map((t) => t.index);
+      const f = await st.c.position.getClaimableFees({ pool: st.poolPk, nftMint: st.nftMint, bitmap: st.s.liquidityBitmap(idx) });
+      feeRaw = takenFeeX(f.slots, idx);
+    } catch (e) {
+      log("flip_pro_warn", `fee read: ${e.message}`); // flip still works, fees stay in the wallet
+    }
+  }
+  amountRaw += feeRaw;
   const removable = st.withReward ? [] : removableSlots(plan.take, st.slots.length, st.slots);
   const room = MAX_SLOTS - (st.slots.length - removable.length) - plan.keep.length;
   return {
@@ -318,6 +338,7 @@ export async function planWithdrawAddPro({ pool_address, position_address, side,
     removable,
     room,
     amountRaw,
+    feeRaw,
     decimals: side === "token" ? st.mintX.decimals : st.mintY.decimals,
     mint: (side === "token" ? st.pool.tokenXMint : st.pool.tokenYMint).toBase58(),
   };
