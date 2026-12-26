@@ -122,3 +122,22 @@ test("unit choice is saved and defaults to USD", async () => {
   st.pnlUnit = "usd"; saveSettings(st);
   assert.equal(pos.currentUnit(), "usd");
 });
+
+test("PnL card follows the ◎ / $ mode: SOL values, SOL win/lose, SOL %", async () => {
+  // red in USD (SOL price fell), green in SOL
+  const p = { ...P, in_range: true, total_value_true_usd: 610.0, total_value_sol: 10.0, pnl_true_usd: -78.8, pnl_pct: -11.26,
+    pnl_sol: 0.2, pnl_pct_sol: 2.0, unclaimed_fees_true_usd: 12.2, unclaimed_fees_sol: 0.2, collected_fees_true_usd: 0, collected_fees_sol: 0.1, sol_price_usd: 61 };
+  const s = await pos.cardData(p, { unit: "sol", candles: [] });
+  assert.equal(s.unit, "sol");
+  assert.equal(s.win, true, "green card in SOL mode");
+  assert.equal(s.pnlSol, 0.2);
+  assert.equal(s.pnlPct, 2.0);
+  assert.equal(s.exitValueSol, 10.0);
+  assert.equal(s.depositSol, 9.8);
+  assert.ok(Math.abs(s.feesSol - 0.3) < 1e-9, "claimed + unclaimed in SOL");
+  const u = await pos.cardData(p, { unit: "usd", candles: [] });
+  assert.equal(u.unit, "usd");
+  assert.equal(u.win, false, "red card in USD mode");
+  assert.equal(u.pnlPct, -11.26);
+  assert.equal(u.pnlUsd, -78.8);
+});

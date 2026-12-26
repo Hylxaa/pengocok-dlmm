@@ -49,3 +49,9 @@ test("fmtPrice compresses tiny prices like the reference card", () => {
   assert.equal(card.fmtPrice(0.000021), "0.0(4)21");
   assert.equal(card.fmtPrice(61.49), "61.49");
 });
+
+test("card renders in SOL mode (long SOL amounts fit) and in USD mode", async () => {
+  const sol = await card.renderPnlCard({ ...base, unit: "sol", pnlSol: -12.3456, depositSol: 100.1234, exitValueSol: 87.7778, feesSol: 0.1541, pnlUsd: 99 });
+  const usd = await card.renderPnlCard({ ...base, unit: "usd", pnlUsd: -2.94, depositUsd: 604.45, exitValueUsd: 601.51, feesUsd: 9.46 });
+  for (const b of [sol, usd]) assert.equal(b.subarray(1, 4).toString(), "PNG");
+});

@@ -381,26 +381,36 @@ export async function sellExited(p, mint, before, { readRaw = tokenRaw, swap = s
   }
 }
 
-/** Card data from a position snapshot. `exit` = true when the position was just closed. */
-export async function cardData(p, { exit = false, exitLabel } = {}) {
+/**
+ * Card data from a position snapshot. `exit` = true when the position was just closed.
+ * `unit` follows the Positions ◎ / $ toggle: in SOL the card (and win/lose) reads PnL in SOL.
+ */
+export async function cardData(p, { exit = false, exitLabel, unit = currentUnit(), candles: given } = {}) {
   const pnl = pnlUsd(p);
+  const sol = unit === "sol";
   const now = Math.floor(Date.now() / 1000);
   const ageMin = Number.isFinite(Number(p.age_minutes)) ? Number(p.age_minutes) : null;
   const opened = p.opened_at ? Math.floor(new Date(p.opened_at).getTime() / 1000) : ageMin != null ? now - ageMin * 60 : null;
-  let candles = [];
+  let candles = given || [];
   const strategyP = detectStrategy(p);
-  if (opened) {
+  if (opened && !given) {
     try { candles = await fetchCandles(p.pool, opened, now); } catch (e) { log("card_warn", `candles: ${e.message}`); }
   }
   const strategy = await strategyP;
   const basis = valueUsd(p) - pnl;
+  const basisSol = valueSol(p) - pnlSol(p);
   const lo = num(p.lower_bin), hi = num(p.upper_bin);
   return {
-    win: pnl >= 0,
+    win: sol ? pnlSol(p) >= 0 : pnl >= 0,
+    unit: sol ? "sol" : "usd",
+    pnlSol: pnlSol(p),
+    depositSol: basisSol > 0 ? basisSol : null,
+    exitValueSol: valueSol(p),
+    feesSol: claimedSol(p) + feesSol(p),
     pair: positionName(p),
     subtitle: isPro(p) ? "DLMM PRO" : null,
     pnlUsd: pnl,
-    pnlPct: num(p.pnl_pct),
+    pnlPct: sol ? pnlPctSol(p) : num(p.pnl_pct),
     depositUsd: basis > 0 ? basis : null,
     exitValueUsd: valueUsd(p),
     feesUsd: claimedUsd(p) + feesUsd(p),
@@ -423,9 +433,9 @@ export async function cardData(p, { exit = false, exitLabel } = {}) {
 
 async function sendCard(p, title, opts = {}) {
   try {
-    const pnl = pnlUsd(p);
+    const u = unitView(p, currentUnit());
     const png = await renderPnlCard(await cardData(p, opts));
-    return !!(await sendPhoto(png, `${pnl >= 0 ? "🟢" : "🔴"} ${positionName(p)} — ${title}\nPnL: ${signedUsd(pnl)} (${signedPct(p.pnl_pct)})`));
+    return !!(await sendPhoto(png, `${u.pnlRaw >= 0 ? "🟢" : "🔴"} ${positionName(p)} — ${title}\nPnL: ${u.pnl} (${signedPct(u.pct)})`));
   } catch (e) {
     log("card_warn", `PnL card gagal: ${e.message}`);
     return false;
@@ -469,7 +479,7 @@ async function doExit(msg, a, sell) {
   const txs = [...(res.claim_txs || []), ...(res.close_txs || [])].map(solscanTx).join("\n");
   return sendMessageWithButtons([
     sell ? "✅ EXIT & SELL SELESAI" : "✅ EXIT SELESAI",
-    cardSent ? null : `PnL: ${signedUsd(pnlUsd(p))} (${signedPct(p.pnl_pct)})`,
+    cardSent ? null : (() => { const u = unitView(p, currentUnit()); return `PnL: ${u.pnl} (${signedPct(u.pct)})`; })(),
     `Posisi: ${shortAddr(p.position)} (${positionName(p)})${res.already_closed ? " — sudah tertutup on-chain" : ""}`,
     txs ? `Tx:\n${txs}` : null,
     ...sold,

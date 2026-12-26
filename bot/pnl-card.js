@@ -104,6 +104,18 @@ export function fmtPrice(v) {
 }
 
 const money = (v) => `${Number(v) < 0 ? "-" : ""}$${Math.abs(Number(v) || 0).toFixed(2)}`;
+const solMoney = (v) => `${Number(v) < 0 ? "-" : ""}${Math.abs(Number(v) || 0).toFixed(4)} SOL`;
+
+/** Largest font size (<= size) at which `text` fits in maxW px. */
+function fitFont(ctx, text, weight, size, maxW, min = 40) {
+  let s = size;
+  ctx.font = `${weight} ${s}px ${FONT}`;
+  while (s > min && ctx.measureText(text).width > maxW) {
+    s -= 2;
+    ctx.font = `${weight} ${s}px ${FONT}`;
+  }
+  return s;
+}
 
 function drawChart(ctx, x, y, w, h, { candles, entryTime, exitTime, entryPrice, exitPrice, inRange, rangeLow, rangeHigh }) {
   roundRect(ctx, x, y, w, h, 22);
@@ -223,12 +235,17 @@ function drawChart(ctx, x, y, w, h, { candles, entryTime, exitTime, entryPrice, 
 
 /**
  * renderPnlCard({ win, pair, pnlUsd, pnlPct, depositUsd, exitValueUsd, feesUsd, durationText,
- *   strategy, bins, exitLabel, candles, entryTime, exitTime, entryPrice, exitPrice, inRange, closedAt })
+ *   strategy, bins, exitLabel, candles, entryTime, exitTime, entryPrice, exitPrice, inRange, closedAt,
+ *   unit, pnlSol, depositSol, exitValueSol, feesSol })
+ * unit "sol" shows PnL / deposit / exit value / fees in SOL (the *Sol fields); default USD.
  * -> PNG Buffer. Throws when rendering fails (caller falls back to text).
  */
 export async function renderPnlCard(o) {
   ensureFonts();
-  const win = o.win ?? Number(o.pnlUsd) >= 0;
+  const sol = o.unit === "sol";
+  const pnlV = Number(sol ? o.pnlSol : o.pnlUsd) || 0;
+  const amt = sol ? solMoney : money;
+  const win = o.win ?? pnlV >= 0;
   const custom = customBackgroundPath(win ? "win" : "lose");
   let img;
   try {
@@ -264,18 +281,20 @@ export async function renderPnlCard(o) {
   ctx.fillStyle = "#FFFFFF"; ctx.font = `800 34px ${FONT}`;
   ctx.fillText(String(o.pair || "?").slice(0, 18), 48, 160);
   ctx.fillStyle = LABEL; ctx.font = `700 16px ${FONT}`;
-  ctx.fillText("PNL (USD)", 48, 226);
+  ctx.fillText(sol ? "PNL (SOL)" : "PNL (USD)", 48, 226);
   const color = win ? GREEN : RED;
-  ctx.fillStyle = color; ctx.font = `800 86px ${FONT}`;
-  ctx.fillText(`${Number(o.pnlUsd) >= 0 ? "+" : "-"}$${Math.abs(Number(o.pnlUsd) || 0).toFixed(2)}`, 44, 318);
+  ctx.fillStyle = color;
+  const big = sol ? `${pnlV >= 0 ? "+" : "-"}${Math.abs(pnlV).toFixed(4)} SOL` : `${pnlV >= 0 ? "+" : "-"}$${Math.abs(pnlV).toFixed(2)}`;
+  fitFont(ctx, big, 800, 86, 520);
+  ctx.fillText(big, 44, 318);
   ctx.font = `700 30px ${FONT}`;
   ctx.fillText(`${Number(o.pnlPct) >= 0 ? "+" : ""}${(Number(o.pnlPct) || 0).toFixed(2)}%`, 48, 362);
 
   // stats grid
   const stats = [
-    ["DEPOSIT", o.depositUsd != null ? money(o.depositUsd) : "—"],
-    ["EXIT VALUE", o.exitValueUsd != null ? money(o.exitValueUsd) : "—"],
-    ["FEES", o.feesUsd != null ? money(o.feesUsd) : "—"],
+    ["DEPOSIT", (sol ? o.depositSol : o.depositUsd) != null ? amt(sol ? o.depositSol : o.depositUsd) : "—"],
+    ["EXIT VALUE", (sol ? o.exitValueSol : o.exitValueUsd) != null ? amt(sol ? o.exitValueSol : o.exitValueUsd) : "—"],
+    ["FEES", (sol ? o.feesSol : o.feesUsd) != null ? amt(sol ? o.feesSol : o.feesUsd) : "—"],
     ["DURATION", o.durationText || "—"],
     ["STRATEGY", o.strategy || "—"],
     [o.binsLabel || "BINS", o.bins != null ? String(o.bins) : "—"],
