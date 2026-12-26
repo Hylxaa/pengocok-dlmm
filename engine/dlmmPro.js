@@ -259,7 +259,15 @@ async function walletAmounts(conn, owner, st) {
 
 // ─── Public API ─────────────────────────────────────────────────
 
-/** Active column index (tick / spacing), used as the "bin" for Auto. */
+/** "pro" when the pool account belongs to the DLMM Pro program, else "dlmm". Read on-chain,
+ * so Auto never depends on a cached position list to pick the engine. */
+export async function poolKind(pool_address, conn = getConnection()) {
+  const info = await conn.getAccountInfo(new PublicKey(pool_address), "confirmed");
+  if (!info) throw new Error("Pool tidak ditemukan on-chain");
+  return info.owner.toBase58() === PRO_PROGRAM_ID ? "pro" : "dlmm";
+}
+
+/** Active column index (tick / spacing), used as the "bin" for Auto, plus the pool's spacing. */
 export async function getActiveColumnPro({ pool_address, withPrice = false }) {
   const conn = getConnection();
   const c = await proClient(conn);

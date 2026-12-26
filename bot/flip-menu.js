@@ -1,9 +1,9 @@
 // "More" menu on a position: manual Withdraw & Add (Token / SOL) and Auto Withdraw & Add.
 import { sendMessage, sendHtmlWithButtons, editHtmlWithButtons } from "../telegram.js";
 import { withdrawAndAdd, planWithdrawAdd, getActiveBin } from "../engine/dlmm.js";
-import { withdrawAndAddPro, planWithdrawAddPro, getActiveColumnPro } from "../engine/dlmmPro.js";
+import { withdrawAndAddPro, planWithdrawAddPro, getActiveColumnPro, poolKind } from "../engine/dlmmPro.js";
 import { activeAddress, getKeypairFor } from "../wallets.js";
-import { getAutoCfg, setAutoCfg, removeAutoCfg, listEnabled, sidesFor, shouldFlip, BIN_MOVE_CHOICES } from "../auto-flip.js";
+import { getAutoCfg, setAutoCfg, removeAutoCfg, listEnabled, sidesFor, shouldFlip, moveSteps, priceMovePct, BIN_MOVE_CHOICES, MOVE_PCT_CHOICES } from "../auto-flip.js";
 import { findPosition, updatedAt } from "./positions.js";
 import { solscanTx } from "./format.js";
 import { log } from "../logger.js";
@@ -149,8 +149,9 @@ async function runManual(msg, arg) {
 
 // ─── Auto ────────────────────────────────────────────────────────
 
-export function autoView(addr, cfg = getAutoCfg(addr), kind = cfg.kind) {
+export function autoView(addr, cfg = getAutoCfg(addr), kind = cfg.kind, spacing = null) {
   const tick = (on, label) => (on ? `✓ ${label}` : label);
+  const pro = kind === "pro";
   const lines = [
     "<b>Auto Withdraw &amp; Add</b>",
     HEAVY,
@@ -158,40 +159,63 @@ export function autoView(addr, cfg = getAutoCfg(addr), kind = cfg.kind) {
     `Status · ${cfg.enabled ? "On" : "Off"}`,
   ];
   if (cfg.enabled && cfg.anchors) {
-    const unit = cfg.kind === "pro" ? "column" : "bin";
     for (const side of sidesFor(cfg.asset)) {
       const a = cfg.anchors[side];
       if (!Number.isFinite(a)) continue;
-      const next = side === "token" ? a - cfg.binMove : a + cfg.binMove;
-      lines.push(`${side === "token" ? "Token" : "SOL"} · last flip ${unit} ${a} · next flip at ${next}`);
+      const label = side === "token" ? "Token" : "SOL";
+      if (pro && spacing > 0) {
+        // Column numbers mean nothing to the user: show the price move left to the next flip.
+        const steps = moveSteps({ ...cfg, kind: "pro" }, side, spacing);
+        const at = side === "token" ? a - steps : a + steps;
+        lines.push(`${label} · next flip when price ${side === "token" ? "drops" : "rises"} ${Math.abs(priceMovePct(at - a, spacing)).toFixed(1)}% from the last flip`);
+      } else if (!pro) {
+        const next = side === "token" ? a - cfg.binMove : a + cfg.binMove;
+        lines.push(`${label} · last flip bin ${a} · next flip at ${next}`);
+      }
     }
   }
-  lines.push("", "Choose the asset, strategy and bin movement for this position.");
+  lines.push("", pro
+    ? "Choose the asset, strategy and price movement for this position."
+    : "Choose the asset, strategy and bin movement for this position.");
   return {
     text: lines.join("\n"),
     rows: [
       ["token", "sol", "both"].map((a) => ({ text: tick(cfg.asset === a, a === "token" ? "Token" : a === "sol" ? "SOL" : "Both"), callback_data: `fa:a:${a}:${addr}` })),
       stratList(kind).map((s) => ({ text: tick(cfg.strategy === s, STRAT_LABEL[s]), callback_data: `fa:s:${STRAT_CODE[s]}:${addr}` })),
-      [{ text: `Bin movement · ${cfg.binMove}`, callback_data: `fa:b:${addr}` }],
+      [pro
+        ? { text: `Price movement · ${cfg.movePct}%`, callback_data: `fa:pm:${addr}` }
+        : { text: `Bin movement · ${cfg.binMove}`, callback_data: `fa:b:${addr}` }],
       [{ text: cfg.enabled ? "Disable" : "Enable", callback_data: `fa:${cfg.enabled ? "off" : "on"}:${addr}` }],
       [{ text: "‹ Back to More", callback_data: `flip:m:${addr}` }],
     ],
   };
 }
 
+/** Kind of a position: stored once Auto is on, else looked up from the wallet scan. */
+async function kindOf(addr, cfg = getAutoCfg(addr)) {
+  if (cfg.kind) return cfg.kind;
+  return (await findPosition(addr).catch(() => null))?.kind === "pro" ? "pro" : "dlmm";
+}
+
 const showAuto = async (msg, addr) => {
-  // kind is stored only once Auto is enabled; look it up so Pro shows Wave before that too.
   const cfg = getAutoCfg(addr);
-  const kind = cfg.kind || (await findPosition(addr).catch(() => null))?.kind;
-  const v = autoView(addr, cfg, kind);
+  const kind = await kindOf(addr, cfg);
+  let spacing = null;
+  if (kind === "pro" && cfg.enabled && cfg.pool) {
+    spacing = (await getActiveColumnPro({ pool_address: cfg.pool }).catch(() => null))?.spacing ?? null;
+  }
+  const v = autoView(addr, cfg, kind, spacing);
   return editHtmlWithButtons(v.text, msg.messageId, v.rows);
 };
 
 async function currentBin(addr) {
   const p = await findPosition(addr);
   if (!p) return null;
-  const ab = await engineOf(p.kind).active({ pool_address: p.pool });
-  return { p, bin: ab.binId };
+  // Engine from the pool's on-chain owner, not from the cached list (a stale or partial scan
+  // could miss the "pro" flag and run Pro on the classic engine, which never sees its price).
+  const kind = await poolKind(p.pool);
+  const ab = await engineOf(kind).active({ pool_address: p.pool });
+  return { p, kind, bin: ab.binId };
 }
 
 async function onAsset(msg, arg) {
@@ -232,6 +256,28 @@ function onBinValue(msg, arg) {
   return showAuto(msg, addr);
 }
 
+/** DLMM Pro: price movement picker (%), shown with the real column math of the pool. */
+async function onPctPicker(msg, addr) {
+  const cfg = getAutoCfg(addr);
+  const p = cfg.pool ? null : await findPosition(addr).catch(() => null);
+  const pool = cfg.pool || p?.pool;
+  const spacing = pool ? (await getActiveColumnPro({ pool_address: pool }).catch(() => null))?.spacing : null;
+  const row = (vals) => vals.map((n) => ({ text: n === cfg.movePct ? `✓ ${n}%` : `${n}%`, callback_data: `fa:pv:${n}:${addr}` }));
+  const col = spacing ? `\nHarga pool ini naik-turun per ${priceMovePct(1, spacing).toFixed(2)}%, jadi angkanya dibulatkan ke langkah terdekat.` : "";
+  return editHtmlWithButtons(`<b>Price movement</b>\nFlip again only after price moves this much past the last flip.${col}`, msg.messageId, [
+    row(MOVE_PCT_CHOICES.slice(0, 3)),
+    row(MOVE_PCT_CHOICES.slice(3)),
+    [{ text: "‹ Back", callback_data: `fa:v:${addr}` }],
+  ]);
+}
+
+function onPctValue(msg, arg) {
+  const { codes: [n], addr } = splitArg(arg);
+  const v = Number(n);
+  if (MOVE_PCT_CHOICES.includes(v)) setAutoCfg(addr, { movePct: v });
+  return showAuto(msg, addr);
+}
+
 async function onEnable(msg, addr) {
   let cur;
   try {
@@ -243,7 +289,7 @@ async function onEnable(msg, addr) {
   const cfg = getAutoCfg(addr);
   const anchors = {};
   for (const side of sidesFor(cfg.asset)) anchors[side] = cur.bin;
-  setAutoCfg(addr, { enabled: true, anchors, wallet: activeAddress(), pool: cur.p.pool, name: nameOf(cur.p), kind: cur.p.kind === "pro" ? "pro" : "dlmm", lastErrorAt: 0 });
+  setAutoCfg(addr, { enabled: true, anchors, wallet: activeAddress(), pool: cur.p.pool, name: nameOf(cur.p), kind: cur.kind, lastErrorAt: 0 });
   return showAuto(msg, addr);
 }
 
@@ -259,8 +305,8 @@ const ERROR_NOTIFY_MS = 10 * 60 * 1000;
 /**
  * One pass over every enabled position. Exported for tests. `flip`/`activeBinOf` override
  * both engines; by default each position uses its own engine (classic or Pro).
- * For Pro the "bin" is the tick-spacing column (tick / spacing), so Bin movement keeps
- * the same meaning: N steps of the pool's price grid past the last flip.
+ * Classic: steps are bins (`binMove`). Pro: steps are tick-spacing columns, derived from
+ * `movePct` and the pool's spacing that comes back with the active column.
  */
 export async function runAutoFlips({ notify = sendHtmlWithButtons, flip, activeBinOf, keypairFor = getKeypairFor } = {}) {
   for (const cfg of listEnabled()) {
@@ -268,19 +314,29 @@ export async function runAutoFlips({ notify = sendHtmlWithButtons, flip, activeB
     if (busy.has(addr)) continue;
     const owner = keypairFor(cfg.wallet);
     if (!owner) continue; // wallet removed from the bot: keep config, do nothing
+    if (!cfg.kind && !activeBinOf) {
+      // Config saved before kind was stored: settle it from the chain once.
+      try {
+        cfg.kind = await poolKind(cfg.pool);
+        setAutoCfg(addr, { kind: cfg.kind });
+      } catch (e) {
+        log("autoflip_warn", `${addr.slice(0, 8)} pool kind: ${e.message}`);
+        continue;
+      }
+    }
     const eng = engineOf(cfg.kind);
     const doFlip = flip || eng.flip;
     const activeOf = activeBinOf || eng.active;
-    let bin;
+    let bin, spacing;
     try {
-      bin = (await activeOf({ pool_address: cfg.pool })).binId;
+      ({ binId: bin, spacing } = await activeOf({ pool_address: cfg.pool }));
     } catch (e) {
       log("autoflip_warn", `${addr.slice(0, 8)} active bin: ${e.message}`);
       continue;
     }
     for (const side of sidesFor(cfg.asset)) {
       const anchor = cfg.anchors?.[side];
-      if (!shouldFlip({ side, activeBin: bin, anchor, binMove: cfg.binMove })) continue;
+      if (!shouldFlip({ side, activeBin: bin, anchor, binMove: moveSteps(cfg, side, spacing) })) continue;
       busy.add(addr);
       let res;
       try {
@@ -352,6 +408,8 @@ export function registerFlipFlow({ callbackHandlers }) {
     { prefix: "fa:s", fn: onStrategy },
     { prefix: "fa:b", fn: onBinPicker },
     { prefix: "fa:bv", fn: onBinValue },
+    { prefix: "fa:pm", fn: onPctPicker },
+    { prefix: "fa:pv", fn: onPctValue },
     { prefix: "fa:on", fn: onEnable },
     { prefix: "fa:off", fn: onDisable },
   );

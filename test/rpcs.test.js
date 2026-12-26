@@ -144,3 +144,57 @@ test("pinned connection: websocket endpoint = the pinned HTTP RPC", () => {
   const c = r.getPinnedConnection();
   assert.ok(r.poolUrls().includes(c.rpcEndpoint));
 });
+
+test("read-your-writes: after a confirmed tx every read/simulate/send carries the slot floor", () => {
+  assert.equal(r.withMinContextSlot({ method: "getBalance", params: ["W"] }, 0).params.length, 1, "no floor = untouched");
+  assert.deepEqual(r.withMinContextSlot({ method: "getBalance", params: ["W", { commitment: "confirmed" }] }, 100).params[1], { commitment: "confirmed", minContextSlot: 100 });
+  assert.deepEqual(r.withMinContextSlot({ method: "getBalance", params: ["W"] }, 100).params[1], { minContextSlot: 100 });
+  assert.deepEqual(r.withMinContextSlot({ method: "getTokenAccountsByOwner", params: ["W", { mint: "M" }, { encoding: "base64" }] }, 7).params[2], { encoding: "base64", minContextSlot: 7 });
+  assert.deepEqual(r.withMinContextSlot({ method: "simulateTransaction", params: ["TX", { encoding: "base64" }] }, 9).params[1], { encoding: "base64", minContextSlot: 9 });
+  assert.deepEqual(r.withMinContextSlot({ method: "getLatestBlockhash", params: [] }, 5).params[0], { minContextSlot: 5 });
+  assert.equal(r.withMinContextSlot({ method: "getBalance", params: ["W", { minContextSlot: 500 }] }, 100).params[1].minContextSlot, 500, "never lowers");
+  const st = { method: "getSignatureStatuses", params: [["S"]] };
+  assert.equal(r.withMinContextSlot(st, 100), st, "methods without minContextSlot untouched");
+});
+
+test("read-your-writes: a node behind the floor (-32016) is asked again until it caught up", async () => {
+  const state = { floor: 0 };
+  const seen = [];
+  let behind = 2;
+  const inner = async (_u, init) => {
+    seen.push(JSON.parse(init.body));
+    if (JSON.parse(init.body).params?.[1]?.minContextSlot && behind-- > 0) {
+      return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, error: { code: -32016, message: "Minimum context slot has not been reached" } }));
+    }
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: 1, result: { context: { slot: 200 }, value: 4_990_000_000 } }));
+  };
+  const f = r.makeFloorFetch(inner, state, { delayMs: 1 });
+  const body = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getBalance", params: ["W", { commitment: "confirmed" }] });
+  await f("x", { method: "POST", body });
+  assert.equal(seen.length, 1);
+  assert.equal(seen[0].params[1].minContextSlot, undefined, "no confirmed tx yet = no floor");
+  state.floor = 150; // a withdraw confirmed at slot 150
+  seen.length = 0;
+  const res = await (await f("x", { method: "POST", body })).json();
+  assert.equal(seen.length, 3, "two stale nodes, third one has the slot");
+  assert.ok(seen.every((b) => b.params[1].minContextSlot === 150));
+  assert.equal(res.result.value, 4_990_000_000, "the fresh balance, not the stale one");
+});
+
+test("pinned connection raises the floor from each confirmed tx and sends it on the next read", async () => {
+  const bodies = [];
+  const fake = async (_u, init) => {
+    const b = JSON.parse(init.body);
+    bodies.push(b);
+    if (b.method === "getSignatureStatuses") return new Response(JSON.stringify({ jsonrpc: "2.0", id: b.id, result: { context: { slot: 4242 }, value: [{ slot: 4240, confirmations: 1, err: null, confirmationStatus: "confirmed" }] } }));
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: b.id, result: { context: { slot: 4300 }, value: 1 } }));
+  };
+  const c = r.getPinnedConnection({ baseFetch: fake });
+  assert.equal(c.minContextSlot(), 0);
+  c.raiseMinContextSlot(4242);
+  await c.getBalance(new (await import("@solana/web3.js")).PublicKey("So11111111111111111111111111111111111111112"));
+  const bal = bodies.find((b) => b.method === "getBalance");
+  assert.equal(bal.params[1].minContextSlot, 4242);
+  c.raiseMinContextSlot(100);
+  assert.equal(c.minContextSlot(), 4242, "floor never goes down");
+});

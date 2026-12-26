@@ -195,13 +195,81 @@ export function makePinnedFetch(baseFetch = globalThis.fetch, initialOrder = nul
   };
 }
 
+// ─── Read-your-writes for multi-tx actions ─────────────────────────
+// One RPC URL (Helius) is load-balanced over several nodes, so pinning the URL is not enough:
+// after a withdraw confirms, the next read or preflight can land on a node a few slots behind
+// and see the old balance ("insufficient lamports") or a missing account (0xbbf). Every
+// confirmed tx raises a slot floor; every later read / simulate / send carries it as
+// minContextSlot, and a node that has not reached it (-32016) is asked again until one has.
+
+/** JSON-RPC methods that accept minContextSlot -> index of their config object in params. */
+export const MIN_SLOT_CONFIG_INDEX = {
+  getAccountInfo: 1, getBalance: 1, getMultipleAccounts: 1, getProgramAccounts: 1,
+  getTokenAccountsByOwner: 2, getTokenAccountBalance: 1,
+  getLatestBlockhash: 0, getEpochInfo: 0, getSlot: 0, getBlockHeight: 0,
+  getSignaturesForAddress: 1, isBlockhashValid: 1, sendTransaction: 1, simulateTransaction: 1,
+};
+
+/** Copy of one JSON-RPC request with minContextSlot >= floor (unchanged if not applicable). */
+export function withMinContextSlot(req, floor) {
+  const i = MIN_SLOT_CONFIG_INDEX[req?.method];
+  if (i === undefined || !(floor > 0)) return req;
+  const params = Array.isArray(req.params) ? [...req.params] : [];
+  if (params.length < i) return req; // missing positional args: leave it to the RPC to reject
+  const cfg = params[i] && typeof params[i] === "object" ? params[i] : {};
+  params[i] = { ...cfg, minContextSlot: Math.max(Number(cfg.minContextSlot) || 0, floor) };
+  return { ...req, params };
+}
+
+const isBehind = (body) => (Array.isArray(body) ? body : [body]).some((r) => r?.error?.code === -32016);
+
+/**
+ * Wrap a pinned fetch with the slot floor. `state.floor` is raised by the Connection after
+ * each confirmed tx. While the node answering is behind the floor, the same request is
+ * repeated (another node behind the same URL usually has it) for up to `waitMs`.
+ */
+export function makeFloorFetch(innerFetch, state, { waitMs = 15_000, delayMs = 400 } = {}) {
+  return async function floorFetch(endpoint, init) {
+    if (!(state.floor > 0) || typeof init?.body !== "string") return innerFetch(endpoint, init);
+    let body;
+    try { body = JSON.parse(init.body); } catch { return innerFetch(endpoint, init); }
+    const reqs = Array.isArray(body) ? body : [body];
+    const patched = reqs.map((r) => withMinContextSlot(r, state.floor));
+    if (patched.every((r, i) => r === reqs[i])) return innerFetch(endpoint, init);
+    const next = { ...init, body: JSON.stringify(Array.isArray(body) ? patched : patched[0]) };
+    const end = Date.now() + waitMs;
+    for (;;) {
+      const res = await innerFetch(endpoint, next);
+      const text = await res.text();
+      let parsed = null;
+      try { parsed = JSON.parse(text); } catch {}
+      if (!parsed || !isBehind(parsed) || Date.now() >= end) {
+        // Body was read as text: rebuild the Response without the original length/encoding headers.
+        return new Response(text, { status: res.status, statusText: res.statusText, headers: { "content-type": "application/json" } });
+      }
+      await new Promise((r) => setTimeout(r, delayMs));
+    }
+  };
+}
+
 /** New Connection pinned to one RPC; create one per write operation. The websocket used for
- * confirmations is the same RPC as the HTTP calls, so "confirmed" means confirmed there. */
-export function getPinnedConnection() {
+ * confirmations is the same RPC as the HTTP calls, so "confirmed" means confirmed there.
+ * Reads after a confirmed tx always see that tx (slot floor, see above). */
+export function getPinnedConnection({ baseFetch = globalThis.fetch } = {}) {
   const urls = poolUrls();
   if (!urls.length) throw new Error("RPC belum di-set. Buka 🌐 RPC → ➕ Add RPC.");
   const order = nextOrder(urls);
-  return new Connection(order[0], { commitment: "confirmed", fetch: makePinnedFetch(globalThis.fetch, order) });
+  const state = { floor: 0 };
+  const conn = new Connection(order[0], { commitment: "confirmed", fetch: makeFloorFetch(makePinnedFetch(baseFetch, order), state) });
+  const confirm = conn.confirmTransaction.bind(conn);
+  conn.confirmTransaction = async (...args) => {
+    const res = await confirm(...args);
+    if (!res?.value?.err) conn.raiseMinContextSlot(res?.context?.slot);
+    return res;
+  };
+  conn.raiseMinContextSlot = (slot) => { if (Number(slot) > state.floor) state.floor = Number(slot); };
+  conn.minContextSlot = () => state.floor;
+  return conn;
 }
 
 /**

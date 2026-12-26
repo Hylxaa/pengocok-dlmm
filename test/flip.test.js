@@ -134,3 +134,46 @@ test("Pro flip menus offer Wave, classic DLMM does not", () => {
   assert.deepEqual(pro.rows[1].map((b) => b.text), ["Spot", "Curve", "Bid-Ask", "✓ Wave"]);
   for (const b of pro.rows.flat()) assert.ok(Buffer.byteLength(b.callback_data) <= 64, b.callback_data);
 });
+
+test("Pro auto uses price % turned into the pool's own columns, not a bin count", () => {
+  // GOAT-SOL Pro: tick spacing 256 = 2.59% per column. 10 "bins" there used to mean ~23%.
+  assert.equal(auto.columnsForPct(10, 256, "token"), 4);
+  assert.ok(Math.abs(auto.priceMovePct(-4, 256) + 9.73) < 0.1, "4 columns down ≈ -9.7%");
+  assert.equal(auto.columnsForPct(10, 256, "sol"), 4);
+  assert.equal(auto.columnsForPct(3, 256, "token"), 1, "never below one column");
+  assert.equal(auto.columnsForPct(10, 10, "token"), 105, "fine-grained pool: many columns");
+  assert.equal(auto.columnsForPct(0, 256, "token"), 0);
+  assert.equal(auto.columnsForPct(10, 0, "token"), 0, "unknown spacing: no flip");
+  assert.equal(auto.moveSteps({ kind: "dlmm", binMove: 10, movePct: 3 }, "token", 256), 10, "classic keeps bins");
+  assert.equal(auto.moveSteps({ kind: "pro", binMove: 10, movePct: 10 }, "token", 256), 4);
+});
+
+test("auto runner on a Pro pool: flips after the % move, measured in that pool's columns", async () => {
+  auto.setAutoCfg(A, { enabled: true, kind: "pro", asset: "token", strategy: "bid_ask", binMove: 10, movePct: 10, anchors: { token: -208 }, wallet: "W1", pool: "P", name: "GOAT-SOL" });
+  const calls = [];
+  let col = -211;
+  const deps = {
+    notify: async () => {},
+    keypairFor: () => ({ publicKey: "k" }),
+    activeBinOf: async () => ({ binId: col, spacing: 256 }),
+    flip: async (a) => { calls.push(col); return { success: true, kind: "pro", activeBin: col, activeTick: col * 256, range: [col * 256 + 256, -53248], ranges: 8, remove_txs: ["r"], add_txs: ["a"], plan: { binIds: [1] } }; },
+  };
+  await menu.runAutoFlips(deps);
+  assert.equal(calls.length, 0, "3 columns = -7.5%: wait");
+  col = -212;
+  await menu.runAutoFlips(deps);
+  assert.deepEqual(calls, [-212], "4 columns = -9.7%: flip (old bin rule needed -218 = -23%)");
+  assert.equal(auto.getAutoCfg(A).anchors.token, -212);
+  auto.removeAutoCfg(A);
+});
+
+test("auto view: Pro shows Price movement in %, classic keeps Bin movement", () => {
+  const pro = menu.autoView(A, { asset: "token", strategy: "bid_ask", binMove: 10, movePct: 10, enabled: true, kind: "pro", anchors: { token: -208 } }, "pro", 256);
+  assert.equal(pro.rows[2][0].text, "Price movement · 10%");
+  assert.equal(pro.rows[2][0].callback_data, `fa:pm:${A}`);
+  assert.ok(pro.text.includes("next flip when price drops 9.7% from the last flip"), pro.text);
+  assert.ok(!/bin|kolom|column/i.test(pro.text.split("\n").slice(3, -1).join("\n")), "no bin/column jargon on Pro");
+  const dlmm = menu.autoView(A, { asset: "token", strategy: "bid_ask", binMove: 10, movePct: 10, enabled: false }, "dlmm");
+  assert.equal(dlmm.rows[2][0].text, "Bin movement · 10");
+  for (const b of [...pro.rows.flat(), ...dlmm.rows.flat()]) assert.ok(Buffer.byteLength(b.callback_data) <= 64, b.callback_data);
+});

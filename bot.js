@@ -183,10 +183,7 @@ async function checkOutOfRange() {
       const out = ab.binId < p.min_bin || ab.binId > p.max_bin + (p.kind === "pro" ? 1 : 0);
       if (out && !p.alerted) {
         setAlerted(p.position, true);
-        await sendMessage(
-          `🔴 OUT OF RANGE: ${p.pool_name}\n` +
-          `Active bin ${ab.binId} di luar [${p.min_bin}, ${p.max_bin}].\n` +
-          `Buka 📊 Positions untuk claim/exit. (Tidak ada aksi otomatis.)`);
+        await sendMessage(`🔴 OUT OF RANGE: ${p.pool_name}`);
       } else if (!out && p.alerted) {
         setAlerted(p.position, false);
         await sendMessage(`🟢 Kembali in-range: ${p.pool_name}`);
