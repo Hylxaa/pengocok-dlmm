@@ -1,11 +1,11 @@
-import { sendMessage, sendMessageWithButtons, editMessageWithButtons, sendHtmlWithButtons, editHtmlWithButtons, sendPhotoWithButtons, deleteMessage } from "../telegram.js";
+import { sendMessage, sendMessageWithButtons, editMessageWithButtons, sendHtmlWithButtons, editHtmlWithButtons, deleteMessage } from "../telegram.js";
 import { searchPools, searchProPools, getActiveBin, deployPosition } from "../engine/dlmm.js";
 import { getWalletBalances } from "../engine/wallet.js";
 import { loadSettings, saveSettings, addPosition } from "../store.js";
 import { getSession, resetSession, resetSession as resetSessionNow } from "./session.js";
 import config from "../config.js";
 import { fmtNum, fmtUsd, shortAddr, solscanTx, strategyLabel } from "./format.js";
-import { renderPoolCard, feeModeLabel } from "./pool-card.js";
+import { feeModeLabel } from "./pool-card.js";
 import { getActiveColumnPro, deployPositionPro } from "../engine/dlmmPro.js";
 import { log } from "../logger.js";
 import { MAX_PRESETS, parseAmountPresets, parseRangePresets, rangePresetLabel, isRangePreset } from "./presets.js";
@@ -49,21 +49,9 @@ async function onMintInput(text) {
   return showPoolPicker(classic, pro, errors, statusId);
 }
 
-/** Pool picker = image card + pool buttons. Falls back to the text list if the photo fails. */
+/** Pool picker = one text table + pool number buttons. */
 async function showPoolPicker(classic, pro, errors = [], replaceId = null) {
   const rows = poolButtons(classic, pro);
-  const token = String((classic[0] || pro[0])?.name || "").split("-")[0] || null;
-  let photo = null;
-  try {
-    photo = await sendPhotoWithButtons(renderPoolCard(classic, pro, { token }),
-      errors.length ? `⚠️ ${errors.join("; ")}`.slice(0, 1000) : "", rows, "pools.png");
-  } catch (e) {
-    log("deploy_warn", `pool card: ${e.message}`);
-  }
-  if (photo) {
-    if (replaceId) await deleteMessage(replaceId).catch(() => null);
-    return photo;
-  }
   const html = poolListHtml(classic, pro, errors);
   const sent = replaceId ? await editHtmlWithButtons(html, replaceId, rows) : await sendHtmlWithButtons(html, rows);
   if (sent) return sent;
@@ -117,29 +105,50 @@ export function compactUsd(v) {
 const esc = (s) => String(s ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
 const pct = (v) => (v == null || !Number.isFinite(Number(v)) ? "-" : `${Number(Number(v).toFixed(2))}%`);
 
-/** Pool list text: DLMM section then DLMM Pro, each pool's details right under its name. */
+/**
+ * Pool list as one compact table (one row per pool) inside <pre>, so the columns line up on a
+ * phone. Section rows split DLMM (bin step) and DLMM Pro (tick spacing). Fee token mode goes in
+ * the header when every pool shares it; otherwise rows paying fees only in the quote get a "Q".
+ */
+/** Pad to `n` and always keep one space after the value, so long values never touch. */
+const padR = (v, n) => `${String(v)} `.padEnd(n);
 export function poolListHtml(classic, pro, errors = []) {
-  const out = ["🚀 <b>Pilih pool</b>", "────────────────────────"];
+  const all = [...classic, ...pro];
+  const names = [...new Set(all.map((p) => p.name).filter(Boolean))];
+  const modes = new Set(all.map((p) => p.collect_fee_mode).filter((m) => m === 0 || m === 1));
+  const mixedModes = modes.size > 1;
+  const multiPair = names.length > 1;
+  const quoteOf = (p) => p.token_y?.symbol || String(p.name || "").split("-")[1] || "?";
+  const head = [`🚀 <b>Pilih pool</b>${names.length === 1 ? ` · <b>${esc(names[0])}</b>` : ""}`];
+  if (modes.size === 1) head.push(`Fee masuk: <b>${esc(feeModeLabel(all.find((p) => p.collect_fee_mode != null)))}</b>`);
+  else if (mixedModes) {
+    const quotes = [...new Set(all.filter((p) => p.collect_fee_mode === 1).map(quoteOf))].join("/");
+    head.push(`<b>Q</b> = fee cuma masuk ${esc(quotes || "quote")}. Tanpa Q = fee masuk token + ${esc(quotes || "quote")}.`);
+  }
+  // "#" column: "1." or "3.Q"; widened when there are 10+ pools.
+  const numW = all.length >= 10 ? (mixedModes ? 6 : 4) : mixedModes ? 5 : 3;
+  const cols = (n, step, fee, tvl, vol, f24, q) =>
+    `${padR(n, numW)}${multiPair ? padR(q, 5) : ""}${padR(step, 5)}${padR(fee, 6)}${padR(tvl, 7)}${padR(vol, 7)}${f24}`;
+  const rule = (title) => `── ${title} ${"─".repeat(Math.max(2, (multiPair ? 34 : 29) + numW - 3 - title.length))}`;
+  const rows = [cols("#", "Step", "Fee", "TVL", "Vol24", "Fee24", "Pair")];
   let n = 0;
-  const entry = (p, stepLine) => {
+  const line = (p, step) => {
     n += 1;
-    const mode = feeModeLabel(p);
-    out.push(`${n}. <b>${esc(p.name)}</b>`, `  ├ ${stepLine} · Base fee <b>${pct(p.fee_pct)}</b>${mode ? ` · ${esc(mode)}` : ""}`, `  └ TVL <b>${esc(compactUsd(p.tvl))}</b> · Vol 24h <b>${esc(compactUsd(p.volume_24h))}</b> · Fee 24h <b>${esc(compactUsd(p.fees_24h))}</b>`, "");
+    const tag = `${n}.${mixedModes && p.collect_fee_mode === 1 ? "Q" : ""}`;
+    rows.push(cols(tag, step ?? "-", pct(p.fee_pct), compactUsd(p.tvl), compactUsd(p.volume_24h), compactUsd(p.fees_24h), quoteOf(p)));
   };
-  out.push("📊 <b>DLMM</b>");
-  if (classic.length) classic.forEach((p) => entry(p, `Bin step <b>${p.bin_step ?? "-"}</b>`));
-  else out.push("<i>Tidak ada pool DLMM</i>", "");
-  out.push("⚡ <b>DLMM Pro</b>");
-  if (pro.length) pro.forEach((p) => entry(p, `Tick spacing <b>${p.tick_spacing ?? "-"}</b>`));
-  else out.push("<i>Tidak ada pool DLMM Pro</i>", "");
+  rows.push(rule("DLMM · bin"));
+  if (classic.length) classic.forEach((p) => line(p, p.bin_step));
+  else rows.push("Tidak ada pool DLMM");
+  rows.push(rule("DLMM PRO · tick"));
+  if (pro.length) pro.forEach((p) => line(p, p.tick_spacing));
+  else rows.push("Tidak ada pool DLMM Pro");
+  const out = [...head, `<pre>${esc(rows.join("\n"))}</pre>`, "Tap nomor pool di bawah untuk pilih."];
   if (errors.length) out.push(`⚠️ <i>${esc(errors.join("; "))}</i>`);
-  return out.join("\n").trimEnd();
+  return out.join("\n");
 }
 
-
-/** Pool buttons: DLMM always in the left column, DLMM Pro always in the right column
- *  (numbers match the card). When one side runs out, its cell is a "—" filler so the
- *  other side stays in its own column. */
+/** Holds the empty half of a button row so DLMM stays left and Pro stays right. */
 const FILLER = { text: "—", callback_data: "dep:nop" };
 export function poolButtons(classic, pro) {
   const left = classic.map((p, i) => ({ text: `${i + 1}. ${p.name} (bin ${p.bin_step ?? "-"})`, callback_data: `dep:pool:${p.pool}` }));

@@ -5,7 +5,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { PublicKey } from "@solana/web3.js";
+import { PublicKey, VersionedTransaction } from "@solana/web3.js";
 import { BorshInstructionCoder } from "@coral-xyz/anchor";
 import { IDL } from "@meteora-ag/dlmm";
 import { getConnection } from "../rpcs.js";
@@ -57,7 +57,62 @@ export function strategyFromShape(ranges, currentTick) {
   return "spot";
 }
 
-/** First add_liquidity_by_strategy* of a classic position (oldest tx first). */
+const isZero = (v) => v == null || (typeof v === "object" && typeof v.isZero === "function" ? v.isZero() : Number(v) === 0);
+
+/**
+ * Strategy of one funded `rebalance_liquidity` add (Meteora web opens positions with it).
+ * Amount per bin = base + delta x distance from the active bin; bit_flag masks 4 / 8 mark a
+ * negative delta_x / delta_y. Flat = Spot, growing away from price = Bid-Ask, shrinking = Curve.
+ * Unfunded adds (layout only) return null and are ignored by the caller.
+ */
+export function strategyFromRebalanceAdd(add) {
+  const flag = Number(add?.bit_flag ?? add?.bitFlag ?? 0);
+  const dx = add?.delta_x ?? add?.deltaX, dy = add?.delta_y ?? add?.deltaY;
+  const fundedX = !isZero(add?.x0) || !isZero(dx), fundedY = !isZero(add?.y0) || !isZero(dy);
+  const signs = [];
+  if (fundedX) signs.push(isZero(dx) ? 0 : flag & 4 ? -1 : 1);
+  if (fundedY) signs.push(isZero(dy) ? 0 : flag & 8 ? -1 : 1);
+  if (!signs.length) return "none";
+  if (signs.every((x) => x === 0)) return "spot";
+  if (signs.every((x) => x > 0)) return "bid_ask";
+  if (signs.every((x) => x < 0)) return "curve";
+  return null;
+}
+
+/** Strategy of a list of opening instructions: explicit strategy enum first, else every funded rebalance add must agree. */
+export function strategyFromOpening(decodedIxs) {
+  const seen = new Set();
+  for (const d of decodedIxs) {
+    const st = strategyFromIx(d);
+    if (st) return st;
+    if (d?.name === "rebalance_liquidity") {
+      for (const add of d.data?.params?.adds || []) {
+        const r = strategyFromRebalanceAdd(add);
+        if (r === null) return null; // mixed slopes: unknown, do not guess
+        if (r !== "none") seen.add(r);
+      }
+    }
+  }
+  return seen.size === 1 ? [...seen][0] : null;
+}
+
+/** Decoded DLMM instructions of one tx (works for legacy, v0 and v1 via raw base64). */
+async function dlmmIxsOf(conn, signature) {
+  const r = await conn._rpcRequest("getTransaction", [signature, { maxSupportedTransactionVersion: 1, encoding: "base64", commitment: "confirmed" }]);
+  const tx = r?.result;
+  if (!tx) return [];
+  const msg = VersionedTransaction.deserialize(Buffer.from(tx.transaction[0], "base64")).message;
+  const lk = tx.meta?.loadedAddresses || {};
+  const keys = msg.getAccountKeys({ accountKeysFromLookups: { writable: (lk.writable || []).map((a) => new PublicKey(a)), readonly: (lk.readonly || []).map((a) => new PublicKey(a)) } });
+  const out = [];
+  for (const ix of msg.compiledInstructions) {
+    if (keys.get(ix.programIdIndex)?.toBase58() !== DLMM_PROGRAM) continue;
+    try { const d = coder.decode(Buffer.from(ix.data)); if (d) out.push(d); } catch {}
+  }
+  return out;
+}
+
+/** Strategy of a classic position from its opening txs (oldest first, first funded slot only). */
 async function classicFromChain(position) {
   const conn = getConnection();
   const key = new PublicKey(position);
@@ -69,20 +124,19 @@ async function classicFromChain(position) {
     if (batch.length < 1000) break;
     before = batch.at(-1).signature;
   }
+  const opening = [];
+  let slot = null;
   for (const s of sigs.reverse().slice(0, 10)) {
     if (s.err) continue;
-    const tx = await conn.getTransaction(s.signature, { maxSupportedTransactionVersion: 0, commitment: "confirmed" });
-    if (!tx) continue;
-    const keys = tx.transaction.message.getAccountKeys({ accountKeysFromLookups: tx.meta?.loadedAddresses });
-    for (const ix of tx.transaction.message.compiledInstructions) {
-      if (keys.get(ix.programIdIndex)?.toBase58() !== DLMM_PROGRAM) continue;
-      let decoded = null;
-      try { decoded = coder.decode(Buffer.from(ix.data)); } catch {}
-      const st = strategyFromIx(decoded);
-      if (st) return st;
-    }
+    if (slot != null && s.slot !== slot) break; // later txs are top-ups, not the opening shape
+    let ixs = [];
+    try { ixs = await dlmmIxsOf(conn, s.signature); } catch (e) { log("strategy_warn", `${String(position).slice(0, 8)} tx ${s.signature.slice(0, 8)}: ${e.message}`); continue; }
+    const funding = ixs.filter((d) => /^add_liquidity|^rebalance_liquidity/.test(d.name));
+    if (!funding.length) continue;
+    slot = s.slot;
+    opening.push(...funding);
   }
-  return null;
+  return opening.length ? strategyFromOpening(opening) : null;
 }
 
 /** Strategy for a position snapshot `p` (uses the bot's own record first). Never throws. */

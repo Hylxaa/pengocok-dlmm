@@ -1139,7 +1139,7 @@ export function proRepositionTicks({ cur, spacing, columns, side }) {
  * connection with a slot floor, so the deploy reads the balance after the close.
  * If the close lands but the new deploy fails, `partial` = funds are in the wallet, no position.
  */
-export async function repositionPro({ position_address, pool_address, strategy, pool_name }) {
+export async function repositionPro({ position_address, pool_address, strategy, pool_name, columns: columnsOverride }) {
   const conn = getPinnedConnection();
   let st;
   try {
@@ -1157,7 +1157,7 @@ export async function repositionPro({ position_address, pool_address, strategy, 
   // Same in-range rule as the Positions screen: the column touching either edge still counts.
   const side = col > upper ? "y" : col + sp < lower ? "x" : null;
   if (!side) return { success: false, error: "Posisi masih in range, tidak perlu reposition." };
-  const columns = (upper - lower) / sp;
+  const columns = Number(columnsOverride) > 0 ? Math.round(Number(columnsOverride)) : (upper - lower) / sp;
   const strat = STRATEGY_TYPES[strategy] ? strategy : "spot";
   const plan = { kind: "pro", side, columns, strategy: strat, old_range: [lower, upper] };
   if (process.env.DRY_RUN === "true") return { success: true, dry_run: true, plan };

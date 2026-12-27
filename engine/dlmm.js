@@ -503,30 +503,48 @@ export async function deployPosition({
 }
 
 // ─── Search Pools by Query ─────────────────────────────────────
+// One shape for every pool the deploy flow sees.
+export function mapClassicPool(p) {
+  return {
+    kind: "dlmm",
+    pool: p.address || p.pool_address,
+    name: p.name,
+    bin_step: p.pool_config?.bin_step ?? p.bin_step ?? p.dlmm_params?.bin_step,
+    fee_pct: p.pool_config?.base_fee_pct ?? p.base_fee_percentage ?? p.fee_pct,
+    tvl: p.tvl ?? p.liquidity,
+    volume_24h: p.volume?.["24h"] ?? p.volume?.h24 ?? p.trade_volume_24h,
+    fees_24h: p.fees?.["24h"] ?? null,
+    // 0 = InputOnly (fee in whichever token enters the swap: base + quote), 1 = OnlyY (quote only)
+    collect_fee_mode: p.pool_config?.collect_fee_mode ?? null,
+    token_x: { symbol: p.mint_x_symbol ?? p.token_x?.symbol, mint: p.mint_x ?? p.token_x?.address },
+    token_y: { symbol: p.mint_y_symbol ?? p.token_y?.symbol, mint: p.mint_y ?? p.token_y?.address },
+  };
+}
+
+export function mapProPool(p) {
+  return {
+    kind: "pro",
+    pool: p.address,
+    name: p.name,
+    tick_spacing: p.pool_config?.tick_spacing ?? null,
+    fee_pct: p.pool_config?.base_fee_pct ?? null,
+    tvl: p.tvl,
+    volume_24h: p.volume?.["24h"] ?? null,
+    fees_24h: p.fees?.["24h"] ?? null,
+    // 0 = OutputToken (fee in X or Y depending on direction: base + quote), 1 = OnlyY (quote only)
+    collect_fee_mode: p.pool_config?.collect_fee_mode ?? null,
+    token_x: { symbol: p.token_x?.symbol, mint: p.token_x?.address },
+    token_y: { symbol: p.token_y?.symbol, mint: p.token_y?.address },
+  };
+}
+
 export async function searchPools({ query, limit = 10 }) {
   const url = `https://dlmm.datapi.meteora.ag/pools?query=${encodeURIComponent(query)}`;
-  const res = await fetch(url);
+  const res = await fetch(url, { signal: AbortSignal.timeout(10_000) });
   if (!res.ok) throw new Error(`Pool search API error: ${res.status} ${res.statusText}`);
   const data = await res.json();
   const pools = (Array.isArray(data) ? data : data.data || []).slice(0, limit);
-  return {
-    query,
-    total: pools.length,
-    pools: pools.map((p) => ({
-      kind: "dlmm",
-      pool: p.address || p.pool_address,
-      name: p.name,
-      bin_step: p.pool_config?.bin_step ?? p.bin_step ?? p.dlmm_params?.bin_step,
-      fee_pct: p.pool_config?.base_fee_pct ?? p.base_fee_percentage ?? p.fee_pct,
-      tvl: p.tvl ?? p.liquidity,
-      volume_24h: p.volume?.["24h"] ?? p.volume?.h24 ?? p.trade_volume_24h,
-      fees_24h: p.fees?.["24h"] ?? null,
-      // 0 = InputOnly (fee in whichever token enters the swap: base + quote), 1 = OnlyY (quote only)
-      collect_fee_mode: p.pool_config?.collect_fee_mode ?? null,
-      token_x: { symbol: p.mint_x_symbol ?? p.token_x?.symbol, mint: p.mint_x ?? p.token_x?.address },
-      token_y: { symbol: p.mint_y_symbol ?? p.token_y?.symbol, mint: p.mint_y ?? p.token_y?.address },
-    })),
-  };
+  return { query, total: pools.length, pools: pools.map(mapClassicPool) };
 }
 
 /** DLMM Pro (tick) pools for a token, from Meteora's Pro data API. */
@@ -536,24 +554,7 @@ export async function searchProPools({ query, limit = 10 }) {
   if (!res.ok) throw new Error(`Pro pool search API error: ${res.status} ${res.statusText}`);
   const data = await res.json();
   const pools = (Array.isArray(data) ? data : data.data || []).slice(0, limit);
-  return {
-    query,
-    total: pools.length,
-    pools: pools.map((p) => ({
-      kind: "pro",
-      pool: p.address,
-      name: p.name,
-      tick_spacing: p.pool_config?.tick_spacing ?? null,
-      fee_pct: p.pool_config?.base_fee_pct ?? null,
-      tvl: p.tvl,
-      volume_24h: p.volume?.["24h"] ?? null,
-      fees_24h: p.fees?.["24h"] ?? null,
-      // 0 = OutputToken (fee in X or Y depending on direction: base + quote), 1 = OnlyY (quote only)
-      collect_fee_mode: p.pool_config?.collect_fee_mode ?? null,
-      token_x: { symbol: p.token_x?.symbol, mint: p.token_x?.address },
-      token_y: { symbol: p.token_y?.symbol, mint: p.token_y?.address },
-    })),
-  };
+  return { query, total: pools.length, pools: pools.map(mapProPool) };
 }
 
 // ─── Claim Fees ────────────────────────────────────────────────
@@ -848,7 +849,7 @@ export function classicRepositionBins({ active, bins, side }) {
  * came out, same bin count and strategy, on the side the price left it on. One pinned
  * connection with a slot floor, so the reopen reads the balance after the close.
  */
-export async function repositionClassic({ position_address, pool_address, strategy, pool_name }) {
+export async function repositionClassic({ position_address, pool_address, strategy, pool_name, bins: binsOverride }) {
   const { StrategyType } = await getDLMM();
   const strat = { spot: "spot", curve: "curve", bid_ask: "bid_ask" }[strategy] || "spot";
   const strategyType = { spot: StrategyType.Spot, curve: StrategyType.Curve, bid_ask: StrategyType.BidAsk }[strat];
@@ -868,7 +869,8 @@ export async function repositionClassic({ position_address, pool_address, strate
   const active = (await pool.getActiveBin()).binId;
   const side = active > upper ? "y" : active < lower ? "x" : null;
   if (!side) return { success: false, error: "Posisi masih in range, tidak perlu reposition." };
-  const bins = upper - lower + 1;
+  // Width: the old range unless bos picked another one on the confirm screen (max 1400 bins/position).
+  const bins = Number(binsOverride) > 0 ? Math.min(1400, Math.round(Number(binsOverride))) : upper - lower + 1;
   const plan = { kind: "dlmm", side, bins, strategy: strat, old_range: [lower, upper] };
   if (process.env.DRY_RUN === "true") return { success: true, dry_run: true, plan };
 

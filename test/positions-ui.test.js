@@ -151,7 +151,7 @@ test("Reposition button opens the reposition flow, not the 'soon' toast", () => 
 test("reposition side: above range = SOL goes below price, below range = token goes above", () => {
   assert.equal(pos.repositionSummary({ active_bin: -520, lower_bin: -599, upper_bin: -530 }, "bid_ask").side, "y");
   assert.equal(pos.repositionSummary({ active_bin: -610, lower_bin: -599, upper_bin: -530 }, null).side, "x");
-  assert.equal(pos.repositionSummary({ active_bin: -610, lower_bin: -599, upper_bin: -530 }, null).strategy, "spot");
+  assert.equal(pos.repositionSummary({ active_bin: -610, lower_bin: -599, upper_bin: -530 }, null).strategy, null, "unknown strategy is not silently Spot");
   assert.equal(pos.repositionSummary({ active_bin: -560, lower_bin: -599, upper_bin: -530 }), null, "in range: nothing to do");
 });
 
@@ -166,4 +166,23 @@ test("exit and card read the position fresh from chain, not the cached screen", 
   const body = (name) => src.slice(src.indexOf(`async function ${name}(`), src.indexOf("\n}\n", src.indexOf(`async function ${name}(`)));
   for (const fn of ["doExit", "confirmExit", "onCard"]) assert.ok(body(fn).includes("freshPosition(a)"), `${fn} uses a fresh snapshot`);
   assert.ok(body("freshPosition").includes("findPosition(a, true)"));
+});
+
+test("reposition plan: same width by default, % range converts per side, matches the engines", async () => {
+  const pos = await import("../bot/positions.js");
+  const { classicRepositionBins } = await import("../engine/dlmm.js");
+  const { proRepositionTicks } = await import("../engine/dlmmPro.js");
+  // Old position from the bug report: bins -623..-530 = 94 bins, price went above.
+  const old = { kind: "dlmm", lower_bin: -623, upper_bin: -530, active_bin: -529, bin_step: 80 };
+  assert.equal(pos.oldWidth(old), 94);
+  const plan = pos.repositionPlan(old, "y", 94);
+  const eng = classicRepositionBins({ active: -529, bins: 94, side: "y" });
+  assert.deepEqual([plan.lower, plan.upper], [eng.min, eng.max]);
+  assert.equal(pos.unitsForPct(50, 80, "y"), 87, "-50% below price on bin step 80: ln2/ln1.008 = 86.99");
+  assert.ok(pos.widthPct(87, 80, "y") >= 50 && pos.widthPct(86, 80, "y") < 50);
+  const pro = { kind: "pro", lower_tick: -53248, upper_tick: -51200, active_tick: -51000, tick_spacing: 256 };
+  assert.equal(pos.oldWidth(pro), 8);
+  const pp = pos.repositionPlan(pro, "x", 8);
+  const pe = proRepositionTicks({ cur: -51000, spacing: 256, columns: 8, side: "x" });
+  assert.deepEqual([pp.lower, pp.upper], [pe.lower, pe.upper]);
 });

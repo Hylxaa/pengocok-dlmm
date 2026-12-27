@@ -542,23 +542,138 @@ export function repositionSummary(p, strategy) {
     text: above
       ? "Harga naik lewat range, isinya SOL. Posisi ditutup lalu dibuka lagi di BAWAH harga sekarang."
       : "Harga turun lewat range, isinya token. Posisi ditutup lalu dibuka lagi di ATAS harga sekarang (token tidak dijual).",
-    strategy: strategy || "spot",
+    strategy: strategy || null,
   };
 }
 
-async function confirmReposition(msg, a) {
-  const p = await findPosition(a, true);
-  if (!p) return showPositions(msg.messageId);
-  const strategy = await detectStrategy(p).catch(() => null);
-  const sum = repositionSummary(p, strategy);
-  if (!sum) {
-    return editHtmlWithButtons(`🔄 <b>Reposition ${esc(positionName(p))}</b>\nPosisi masih in range, belum perlu dipindah.`, msg.messageId, [[{ text: "⬅️ Kembali", callback_data: `pos:v:${a}` }]]);
+// ─── Reposition: confirm screen with ⚙️ Atur / 🔄 Refresh / ✅ Konfirmasi ─────────
+// Choices live per position (not in the session) so another flow cannot wipe them.
+const repoDraft = new Map(); // position -> { strategy, width }
+
+/** Price step of one unit: classic bin step, or one Pro tick-spacing column, in bps. */
+const unitBps = (p) => (isPro(p) ? (1.0001 ** num(p.tick_spacing) - 1) * 1e4 : num(p.bin_step));
+
+/** Width of the old range in units (bins / Pro columns). */
+export function oldWidth(p) {
+  if (isPro(p)) return Math.max(1, Math.round((num(p.upper_tick) - num(p.lower_tick)) / num(p.tick_spacing)));
+  return Math.max(1, num(p.upper_bin) - num(p.lower_bin) + 1);
+}
+
+/** % price span of `n` units: SOL side below price measures the drop, token side above the rise. */
+export function widthPct(n, stepBps, side) {
+  const s = num(stepBps) / 1e4;
+  if (!(s > 0) || !(n > 0)) return null;
+  return side === "y" ? (1 - (1 + s) ** -n) * 100 : ((1 + s) ** n - 1) * 100;
+}
+
+/** Units needed to span `pct` % of price on that side. */
+export function unitsForPct(pct, stepBps, side) {
+  const s = num(stepBps) / 1e4, q = num(pct) / 100;
+  if (!(s > 0) || !(q > 0) || (side === "y" && q >= 1)) return null;
+  const n = side === "y" ? -Math.log(1 - q) / Math.log(1 + s) : Math.log(1 + q) / Math.log(1 + s);
+  return Math.max(1, Math.ceil(n - 1e-9));
+}
+
+/** New range the reposition would open right now (same math as the engines). */
+export function repositionPlan(p, side, width) {
+  if (isPro(p)) {
+    const sp = num(p.tick_spacing), f = Math.floor(num(p.active_tick) / sp) * sp;
+    const t = side === "x" ? { lower: f + sp, upper: f + sp + width * sp } : { lower: f - width * sp, upper: f };
+    return { ...t, units: width, pct: widthPct(width, unitBps(p), side) };
   }
-  return editHtmlWithButtons([
+  const act = num(p.active_bin);
+  const r = side === "x" ? { lower: act + 1, upper: act + width } : { lower: act - width + 1, upper: act };
+  return { ...r, units: width, pct: widthPct(width, unitBps(p), side) };
+}
+
+const pct1 = (v) => (v == null ? "-" : `${Number(v.toFixed(v >= 10 ? 0 : 1))}%`);
+
+async function loadRepo(a, { fresh = true } = {}) {
+  const p = await findPosition(a, fresh);
+  if (!p) return null;
+  let d = repoDraft.get(a);
+  if (!d) {
+    d = { strategy: await detectStrategy(p).catch(() => null), width: oldWidth(p) };
+    repoDraft.set(a, d);
+  }
+  return { p, d, sum: repositionSummary(p, d.strategy) };
+}
+
+function repoText(p, d, sum) {
+  const plan = repositionPlan(p, sum.side, d.width);
+  const unit = isPro(p) ? "kolom" : "bin";
+  const old = oldWidth(p);
+  return [
     `🔄 <b>Reposition ${esc(positionName(p))}?</b>`,
     esc(sum.text),
-    `Lebar range sama, strategi ${esc(strategyLabel(sum.strategy))}.`,
-  ].join("\n"), msg.messageId, [[{ text: "✅ Reposition", callback_data: `pos:rpg:${a}` }, ...backTo(a)]]);
+    "",
+    `Strategi: <b>${d.strategy ? esc(strategyLabel(d.strategy)) : "belum kebaca, pilih di ⚙️ Atur"}</b>`,
+    `Range baru: <b>${plan.units} ${unit}</b> (${pct1(plan.pct)} ${sum.side === "y" ? "di bawah" : "di atas"} harga)${d.width === old ? " · sama kayak lama" : ` · lama ${old} ${unit}`}`,
+    `🕐 <i>harga per ${updatedAt()}</i>`,
+  ].join("\n");
+}
+
+const repoButtons = (a, d) => [
+  [{ text: "⚙️ Atur", callback_data: `pos:rpa:${a}` }, { text: "🔄 Refresh", callback_data: `pos:rpr:${a}` }, { text: "✅ Konfirmasi", callback_data: d.strategy ? `pos:rpg:${a}` : `pos:rpa:${a}` }],
+  backTo(a),
+];
+
+async function confirmReposition(msg, a, { keepDraft = false } = {}) {
+  if (!keepDraft) repoDraft.delete(a);
+  const r = await loadRepo(a);
+  if (!r) return showPositions(msg.messageId);
+  if (!r.sum) {
+    repoDraft.delete(a);
+    return editHtmlWithButtons(`🔄 <b>Reposition ${esc(positionName(r.p))}</b>\nPosisi masih in range, belum perlu dipindah.`, msg.messageId, [[{ text: "⬅️ Kembali", callback_data: `pos:v:${a}` }]]);
+  }
+  return editHtmlWithButtons(repoText(r.p, r.d, r.sum), msg.messageId, repoButtons(a, r.d));
+}
+
+const REPO_STRATS = [["spot", "Spot"], ["curve", "Curve"], ["bid_ask", "Bid-Ask"]];
+
+async function repoSettings(msg, a) {
+  const r = await loadRepo(a, { fresh: false });
+  if (!r?.sum) return confirmReposition(msg, a);
+  const { p, d, sum } = r;
+  const strats = isPro(p) ? [...REPO_STRATS, ["wave", "Wave"]] : REPO_STRATS;
+  const old = oldWidth(p), step = unitBps(p);
+  const widths = [{ key: "o", n: old, label: `Sama (${old})` }];
+  for (const [i, rp] of (loadSettings().rangePresets || []).entries()) {
+    const n = unitsForPct(rp.down, step, sum.side);
+    if (n && !widths.some((w) => w.n === n)) widths.push({ key: String(i), n, label: `${rp.down}%` });
+  }
+  const unit = isPro(p) ? "kolom" : "bin";
+  return editHtmlWithButtons([
+    `⚙️ <b>Atur reposition ${esc(positionName(p))}</b>`,
+    `Strategi: <b>${d.strategy ? esc(strategyLabel(d.strategy)) : "-"}</b> · Range: <b>${d.width} ${unit}</b> (${pct1(widthPct(d.width, step, sum.side))})`,
+    "Range % = lebar dari harga sekarang ke ujung range.",
+  ].join("\n"), msg.messageId, [
+    strats.map(([k, l]) => ({ text: d.strategy === k ? `✅ ${l}` : l, callback_data: `pos:rps:${a}:${k}` })),
+    widths.map((w) => ({ text: d.width === w.n ? `✅ ${w.label}` : w.label, callback_data: `pos:rpw:${a}:${w.key}` })),
+    [{ text: "⬅️ Kembali", callback_data: `pos:rpb:${a}` }],
+  ]);
+}
+
+/** "pos:rps" arg = "<position>:<strategy>". */
+async function repoPickStrategy(msg, arg) {
+  const [a, k] = String(arg).split(":");
+  const d = repoDraft.get(a) || {};
+  if (["spot", "curve", "bid_ask", "wave"].includes(k)) repoDraft.set(a, { ...d, strategy: k, width: d.width });
+  return repoSettings(msg, a);
+}
+
+/** "pos:rpw" arg = "<position>:<o|preset index>". */
+async function repoPickWidth(msg, arg) {
+  const [a, key] = String(arg).split(":");
+  const r = await loadRepo(a, { fresh: false });
+  if (!r?.sum) return confirmReposition(msg, a);
+  let n = oldWidth(r.p);
+  if (key !== "o") {
+    const rp = (loadSettings().rangePresets || [])[Number(key)];
+    n = rp ? unitsForPct(rp.down, unitBps(r.p), r.sum.side) || n : n;
+  }
+  repoDraft.set(a, { ...r.d, width: n });
+  return repoSettings(msg, a);
 }
 
 async function doReposition(msg, a) {
@@ -567,9 +682,14 @@ async function doReposition(msg, a) {
   if (!p) return showPositions(msg.messageId);
   repoBusy.add(a);
   try {
+    const choice = repoDraft.get(a) || { strategy: await detectStrategy(p).catch(() => null), width: oldWidth(p) };
+    if (!choice.strategy) return repoSettings(msg, a); // never fall back to Spot silently
     await editHtmlWithButtons("⏳ Reposition berjalan…", msg.messageId, []);
-    const strategy = await detectStrategy(p).catch(() => null);
-    const res = await (isPro(p) ? repositionPro : repositionClassic)({ position_address: p.position, pool_address: p.pool, strategy, pool_name: positionName(p) });
+    const res = await (isPro(p) ? repositionPro : repositionClassic)({
+      position_address: p.position, pool_address: p.pool, strategy: choice.strategy, pool_name: positionName(p),
+      ...(isPro(p) ? { columns: choice.width } : { bins: choice.width }),
+    });
+    repoDraft.delete(a);
     if (res.dry_run) return sendMessageWithButtons("🧪 DRY RUN · reposition tidak dikirim.", [MENU_ROW]);
     const oldTxs = (res.close_txs || []).map(solscanTx);
     if (!res.success) {
@@ -623,5 +743,10 @@ export function registerPositionsFlow({ commandHandlers, callbackHandlers }) {
     { prefix: "pos:soon", fn: onSoon, answersCallback: true },
     { prefix: "pos:rp", fn: confirmReposition },
     { prefix: "pos:rpg", fn: doReposition },
+    { prefix: "pos:rpa", fn: repoSettings },
+    { prefix: "pos:rpr", fn: (msg, a) => confirmReposition(msg, a, { keepDraft: true }) },
+    { prefix: "pos:rpb", fn: (msg, a) => confirmReposition(msg, a, { keepDraft: true }) },
+    { prefix: "pos:rps", fn: repoPickStrategy },
+    { prefix: "pos:rpw", fn: repoPickWidth },
   );
 }
