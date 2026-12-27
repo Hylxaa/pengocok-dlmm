@@ -7,9 +7,7 @@ import {
 } from "./telegram.js";
 import { getSession, resetSession } from "./bot/session.js";
 import { getWalletBalances } from "./engine/wallet.js";
-import { getActiveBin } from "./engine/dlmm.js";
-import { getActiveColumnPro } from "./engine/dlmmPro.js";
-import { loadPositions, setAlerted } from "./store.js";
+import { checkOutOfRange } from "./bot/range-alert.js";
 import { fmtNum, fmtUsd, shortAddr } from "./bot/format.js";
 import { registerDeployFlow, looksLikeMint, handleMintPaste } from "./bot/deploy.js";
 import { registerPositionsFlow, showPositions } from "./bot/positions.js";
@@ -173,26 +171,6 @@ async function onMessage(msg) {
 
 // ─── Alert out-of-range (notifikasi saja, TANPA aksi otomatis) ───
 const ALERT_INTERVAL_MS = 120_000;
-
-async function checkOutOfRange() {
-  for (const p of loadPositions()) {
-    try {
-      // Pro positions store tick columns as min/max_bin; the active column comes from the Pro pool.
-      const ab = p.kind === "pro" ? await getActiveColumnPro({ pool_address: p.pool }) : await getActiveBin({ pool_address: p.pool });
-      // A fresh single-sided Pro deploy ends right under the active column: that column still counts as in range.
-      const out = ab.binId < p.min_bin || ab.binId > p.max_bin + (p.kind === "pro" ? 1 : 0);
-      if (out && !p.alerted) {
-        setAlerted(p.position, true);
-        await sendMessage(`🔴 OUT OF RANGE: ${p.pool_name}`);
-      } else if (!out && p.alerted) {
-        setAlerted(p.position, false);
-        await sendMessage(`🟢 Kembali in-range: ${p.pool_name}`);
-      }
-    } catch (e) {
-      log("alert_error", `${p.position}: ${e.message}`);
-    }
-  }
-}
 
 setInterval(() => { if (walletConfigured()) checkOutOfRange().catch(() => null); }, ALERT_INTERVAL_MS);
 

@@ -42,12 +42,7 @@ test("bin selection: token-only above active, SOL-only below, skips mixed and ac
   assert.deepEqual(selectFlipBins(bins, -10, "sol"), { binIds: [-12, -11], amountRaw: 900n });
 });
 
-test("More, strategy and confirm screens match the reference", () => {
-  const m = menu.moreView(A);
-  assert.ok(m.text.startsWith("<b>More</b>\nWithdraw &amp; Add processes only bins for the selected asset."));
-  assert.deepEqual(m.rows.map((r) => r.map((b) => b.text)), [
-    ["Withdraw & Add 100% (Token)"], ["Withdraw & Add 100% (SOL)"], ["Auto Withdraw & Add"], ["Back"],
-  ]);
+test("strategy and confirm screens match the reference; Back returns to the position", () => {
   const s = menu.strategyView("token", A);
   assert.equal(s.text, "<b>Withdraw &amp; Add (TOKEN)</b> · choose a strategy");
   assert.deepEqual(s.rows.map((r) => r.map((b) => b.text)), [["Spot", "Curve", "Bid-Ask"], ["Back"]]);
@@ -65,7 +60,14 @@ test("More, strategy and confirm screens match the reference", () => {
   assert.deepEqual(c.rows.map((r) => r.map((b) => b.text)), [["Confirm"], ["Refresh price", "Cancel"]]);
   const none = menu.confirmView({ ...plan, binIds: [] }, "bid_ask", A);
   assert.ok(!none.rows.flat().some((b) => b.text === "Confirm"), "no Confirm when nothing to flip");
-  for (const v of [m, s, c]) for (const b of v.rows.flat()) assert.ok(Buffer.byteLength(b.callback_data) <= 64, b.callback_data);
+  const w = menu.withdrawAddView(A);
+  assert.deepEqual(w.rows.map((r) => r.map((b) => b.text)), [
+    ["Withdraw & Add 100% (Token)"], ["Withdraw & Add 100% (SOL)"], ["Auto Withdraw & Add"], ["‹ Back"],
+  ]);
+  assert.equal(w.rows[3][0].callback_data, `pos:v:${A}`, "menu Back = position detail");
+  assert.equal(s.rows[1][0].callback_data, `flip:m:${A}`, "inner Back = Withdraw & Add menu");
+  assert.equal(c.rows[1][1].callback_data, `flip:m:${A}`);
+  for (const v of [s, c]) for (const b of v.rows.flat()) assert.ok(Buffer.byteLength(b.callback_data) <= 64, b.callback_data);
 });
 
 test("Auto screen matches the reference and fits callback limits", () => {
@@ -75,7 +77,7 @@ test("Auto screen matches the reference and fits callback limits", () => {
     "Choose the asset, strategy and bin movement for this position.",
   ]);
   assert.deepEqual(v.rows.map((r) => r.map((b) => b.text)), [
-    ["✓ Token", "SOL", "Both"], ["Spot", "Curve", "✓ Bid-Ask"], ["Bin movement · 10"], ["Enable"], ["‹ Back to More"],
+    ["✓ Token", "SOL", "Both"], ["Spot", "Curve", "✓ Bid-Ask"], ["Bin movement · 10"], ["Enable"], ["‹ Back"],
   ]);
   for (const b of v.rows.flat()) assert.ok(Buffer.byteLength(b.callback_data) <= 64, b.callback_data);
 });

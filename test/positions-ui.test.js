@@ -61,10 +61,11 @@ test("detail card matches the reference layout", () => {
 test("detail buttons match the reference layout and fit Telegram limits", () => {
   const rows = pos.detailButtons(P);
   assert.deepEqual(rows.map((r) => r.map((b) => b.text)), [
-    ["💸 Claim"], ["🚪 Exit", "🚪 Exit & Sell"], ["🔄 Reposition", "🔄 Flip", "More"],
+    ["💸 Claim"], ["🚪 Exit", "🚪 Exit & Sell"], ["🔄 Reposition", "🔁 Withdraw & Add"],
     ["🎯 TP / SL", "🖼️ Card", "🙈 Private"], ["🌊 Meteora", "🔍 Solscan"], ["⬅️ List", "◎", "🔄 Refresh"],
   ]);
-  assert.equal(rows[2][2].callback_data, `flip:m:${A}`);
+  assert.equal(rows[2][1].callback_data, `flip:m:${A}`);
+  assert.ok(!rows.flat().some((b) => /Flip|More/.test(b.text)), "no Flip / More buttons");
   assert.equal(rows[4][0].url, "https://app.meteora.ag/dlmm/AAdZBNZpGmfeHe98QM4wAmhahZ4STFvcpwbmC42Aca33");
   assert.equal(rows[4][1].url, `https://solscan.io/account/${A}`);
   for (const b of rows.flat()) if (b.callback_data) assert.ok(Buffer.byteLength(b.callback_data) <= 64, b.callback_data);

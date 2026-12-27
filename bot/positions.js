@@ -24,7 +24,7 @@ const DASHED = THIN;
 const RIGHT = "▶\uFE0E";
 const LEFT = "◀\uFE0E";
 const BAR = 7;
-const SOON = { repo: "Reposition", flip: "Flip", more: "More", tpsl: "TP / SL" };
+const SOON = { tpsl: "TP / SL" };
 
 const esc = (s) => String(s ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
 const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
@@ -264,7 +264,7 @@ export function detailButtons(p, unit = currentUnit()) {
   return [
     [{ text: "💸 Claim", callback_data: `pos:c:${a}` }],
     [{ text: "🚪 Exit", callback_data: `pos:x:${a}` }, { text: "🚪 Exit & Sell", callback_data: `pos:xs:${a}` }],
-    [{ text: "🔄 Reposition", callback_data: `pos:rp:${a}` }, { text: "🔄 Flip", callback_data: "pos:soon:flip" }, { text: "More", callback_data: `flip:m:${a}` }],
+    [{ text: "🔄 Reposition", callback_data: `pos:rp:${a}` }, { text: "🔁 Withdraw & Add", callback_data: `flip:m:${a}` }],
     [{ text: "🎯 TP / SL", callback_data: "pos:soon:tpsl" }, { text: "🖼️ Card", callback_data: `pos:card:${a}` }, { text: isPrivate() ? "👁️ Show" : "🙈 Private", callback_data: `pos:priv:${a}` }],
     [{ text: "🌊 Meteora", url: `https://app.meteora.ag/${isPro(p) ? "dlmm-pro" : "dlmm"}/${p.pool}` }, { text: "🔍 Solscan", url: solscanAccount(a) }],
     [{ text: "⬅️ List", callback_data: "pos" }, unitButton(unit, `pos:u:${a}`), { text: "🔄 Refresh", callback_data: `pos:r:${a}` }],

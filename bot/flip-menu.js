@@ -1,4 +1,4 @@
-// "More" menu on a position: manual Withdraw & Add (Token / SOL) and Auto Withdraw & Add.
+// 🔁 Withdraw & Add on a position: menu with manual Token / SOL and Auto.
 import { sendMessage, sendHtmlWithButtons, editHtmlWithButtons } from "../telegram.js";
 import { withdrawAndAdd, planWithdrawAdd, getActiveBin } from "../engine/dlmm.js";
 import { withdrawAndAddPro, planWithdrawAddPro, getActiveColumnPro, poolKind } from "../engine/dlmmPro.js";
@@ -32,25 +32,22 @@ const ENGINE = {
 const engineOf = (kind) => ENGINE[kind === "pro" ? "pro" : "dlmm"];
 const unitOf = (kind) => (kind === "pro" ? "range" : "bin");
 
-// ─── More ────────────────────────────────────────────────────────
+// ─── Withdraw & Add menu (one button on the position detail) ─────
 
-export function moreView(addr, kind = "dlmm") {
+export function withdrawAddView(addr) {
   return {
-    text: kind === "pro"
-      ? "<b>More</b>\nWithdraw &amp; Add processes only ranges for the selected asset. Mixed ranges are cut at the current price; the active column is skipped and the overall range stays unchanged."
-      : "<b>More</b>\nWithdraw &amp; Add processes only bins for the selected asset. Mixed bins and the active bin are skipped; the position and range stay unchanged.",
+    text: "<b>🔁 Withdraw &amp; Add</b>\nPilih aset yang dipindah, atau nyalakan Auto.",
     rows: [
       [{ text: "Withdraw & Add 100% (Token)", callback_data: `flip:p:t:${addr}` }],
       [{ text: "Withdraw & Add 100% (SOL)", callback_data: `flip:p:s:${addr}` }],
       [{ text: "Auto Withdraw & Add", callback_data: `fa:v:${addr}` }],
-      [{ text: "Back", callback_data: `pos:v:${addr}` }],
+      [{ text: "‹ Back", callback_data: `pos:v:${addr}` }],
     ],
   };
 }
 
-const showMore = async (msg, addr) => {
-  const p = await findPosition(addr).catch(() => null);
-  const v = moreView(addr, p?.kind);
+const showWithdrawAdd = async (msg, addr) => {
+  const v = withdrawAddView(addr);
   return editHtmlWithButtons(v.text, msg.messageId, v.rows);
 };
 
@@ -186,7 +183,7 @@ export function autoView(addr, cfg = getAutoCfg(addr), kind = cfg.kind, spacing 
         ? { text: `Price movement · ${cfg.movePct}%`, callback_data: `fa:pm:${addr}` }
         : { text: `Bin movement · ${cfg.binMove}`, callback_data: `fa:b:${addr}` }],
       [{ text: cfg.enabled ? "Disable" : "Enable", callback_data: `fa:${cfg.enabled ? "off" : "on"}:${addr}` }],
-      [{ text: "‹ Back to More", callback_data: `flip:m:${addr}` }],
+      [{ text: "‹ Back", callback_data: `flip:m:${addr}` }],
     ],
   };
 }
@@ -391,7 +388,7 @@ export function startAutoFlipLoop(intervalMs = 30_000) {
 
 export function registerFlipFlow({ callbackHandlers }) {
   callbackHandlers.push(
-    { prefix: "flip:m", fn: showMore },
+    { prefix: "flip:m", fn: showWithdrawAdd },
     {
       prefix: "flip:p",
       fn: async (msg, arg) => {
