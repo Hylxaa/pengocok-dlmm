@@ -488,7 +488,7 @@ async function doExit(msg, a, sell) {
     sold = await sellExited(p, mint, before);
   }
   const cardSent = await cardPromise;
-  resetSession();
+  getSession().data.posList = null; // list is stale after an exit; other session state stays
   const txs = [...(res.claim_txs || []), ...(res.close_txs || [])].map(solscanTx).join("\n");
   return sendMessageWithButtons([
     sell ? "✅ EXIT & SELL SELESAI" : "✅ EXIT SELESAI",
@@ -588,7 +588,7 @@ async function doReposition(msg, a) {
       strategy: res.strategy, amount_sol: res.side === "y" ? Number(res.amount_raw) / 1e9 : null,
       min_bin: d.bin_range.min, max_bin: d.bin_range.max, opened_at: new Date().toISOString(), alerted: false,
     });
-    resetSession();
+    getSession().data.posList = null;
     return sendMessageWithButtons([
       `✅ Reposition ${positionName(p)}`,
       res.side === "y" ? "SOL dipasang lagi di bawah harga." : "Token dipasang lagi di atas harga.",

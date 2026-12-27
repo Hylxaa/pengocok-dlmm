@@ -84,3 +84,20 @@ test("Pro deploy rebuilds on a preflight 'Blockhash not found' (nothing was sent
   assert.equal(out, "ok");
   assert.equal(n, 2);
 });
+
+test("Pro deposit API: a hanging request does not hold the Positions screen once cached", async () => {
+  const { proDeposits } = await import("../engine/dlmmPro.js");
+  const W = "Wslow", P = "Pslow";
+  const first = await proDeposits(W, P, { fetcher: async () => ({ pos1: { d: 1 } }), fastMs: 20 });
+  assert.deepEqual(first, { pos1: { d: 1 } });
+  let release;
+  const hang = () => new Promise((r) => { release = () => r({ pos1: { d: 2 } }); });
+  const t = Date.now();
+  const second = await proDeposits(W, P, { fetcher: hang, fastMs: 20 });
+  assert.ok(Date.now() - t < 500, "answered from cache instead of waiting for the API");
+  assert.deepEqual(second, { pos1: { d: 1 } });
+  release();
+  await new Promise((r) => setTimeout(r, 5));
+  const third = await proDeposits(W, P, { fetcher: async () => { throw new Error("down"); }, fastMs: 20 });
+  assert.deepEqual(third, { pos1: { d: 2 } }, "slow answer refreshed the cache; API down falls back to it");
+});

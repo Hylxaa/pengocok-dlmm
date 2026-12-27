@@ -112,7 +112,7 @@ async function onMessage(msg) {
         .filter((h) => data === h.prefix || data.startsWith(h.prefix + ":"))
         .sort((a, b) => b.prefix.length - a.prefix.length)[0];
       // Handlers flagged answersCallback reply with their own toast text.
-      if (!match?.answersCallback) await answerCallbackQuery(msg.callbackQueryId);
+      if (!match?.answersCallback && !msg.answered) await answerCallbackQuery(msg.callbackQueryId);
       if (match) {
         if (!walletConfigured() && !walletless(match.prefix)) {
           if (match.answersCallback) await answerCallbackQuery(msg.callbackQueryId);
@@ -120,7 +120,7 @@ async function onMessage(msg) {
         }
         const arg = data === match.prefix ? null : data.slice(match.prefix.length + 1);
         const out = await match.fn(msg, arg);
-        if (match.answersCallback) await answerCallbackQuery(msg.callbackQueryId, out?.toast || "");
+        if (match.answersCallback && !msg.answered) await answerCallbackQuery(msg.callbackQueryId, out?.toast || "");
       }
       return;
     }

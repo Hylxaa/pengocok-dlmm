@@ -229,8 +229,8 @@ test("Settings and the deploy panel use the same preset parsers (legacy 30/5 sti
   assert.equal(p.rangePresetLabel({ down: 30, up: 0 }), "-30%");
   assert.equal(p.rangePresetLabel({ down: 30, up: 5 }), "-30% +5%");
   const src = (await import("node:fs")).readFileSync(new URL("../bot/settings.js", import.meta.url), "utf8");
-  assert.match(src, /parseAmountPresets\(text\)/);
-  assert.match(src, /parseRangePresets\(text\)/);
+  assert.match(src, /parseAmountPresets,/);
+  assert.match(src, /parseRangePresets,/);
 });
 
 test("Pro deploy cleanup: 'already closed' without a close tx is NOT proof the rent came back", async () => {

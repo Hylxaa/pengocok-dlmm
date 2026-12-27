@@ -944,16 +944,29 @@ export async function closePositionPro({ position_address, pool_address, conn: g
 
 // ─── Positions (detection + value + PnL) ────────────────────────
 
-async function proDeposits(wallet, pool) {
-  try {
-    const res = await fetch(`${PRO_API}/wallets/${wallet}/positions/pools/${pool}?status=open&page_size=50`, { signal: AbortSignal.timeout(8000) });
-    if (!res.ok) return {};
-    const body = await res.json();
-    return Object.fromEntries((body.data || []).map((p) => [p.position_address, p]));
-  } catch (e) {
-    log("pnl_pro_api", `${pool.slice(0, 8)}: ${e.message}`);
-    return {};
-  }
+// Deposit history from the Meteora Pro API, cached per wallet+pool. The API is usually ~60 ms
+// but sometimes hangs until the timeout; with a cached answer the Positions screen waits at
+// most PRO_API_FAST_MS and the slow request still refreshes the cache in the background.
+const PRO_API_TIMEOUT_MS = 8000;
+const PRO_API_FAST_MS = 2000;
+const _proDeposits = new Map(); // `${wallet}:${pool}` -> byPosition
+
+async function fetchProDeposits(wallet, pool) {
+  const res = await fetch(`${PRO_API}/wallets/${wallet}/positions/pools/${pool}?status=open&page_size=50`, { signal: AbortSignal.timeout(PRO_API_TIMEOUT_MS) });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const body = await res.json();
+  return Object.fromEntries((body.data || []).map((p) => [p.position_address, p]));
+}
+
+export async function proDeposits(wallet, pool, { fetcher = fetchProDeposits, fastMs = PRO_API_FAST_MS } = {}) {
+  const key = `${wallet}:${pool}`;
+  const live = fetcher(wallet, pool).then((d) => { _proDeposits.set(key, d); return d; });
+  live.catch((e) => log("pnl_pro_api", `${pool.slice(0, 8)}: ${e.message}`));
+  const cached = _proDeposits.get(key);
+  if (!cached) return live.catch(() => ({}));
+  const slow = new Promise((r) => setTimeout(() => r(null), fastMs));
+  const first = await Promise.race([live.catch(() => null), slow]);
+  return first ?? cached;
 }
 
 /** Every open DLMM Pro position of `wallet`, in the same shape as computePositions(). */

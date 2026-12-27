@@ -113,28 +113,46 @@ async function showSettings(messageId = null) {
 }
 
 // Same parsers as the deploy panel's ⚙️ Preset screen, so both editors accept the same input.
-async function editAmounts() {
-  getSession().awaitingText = async (text) => {
-    const v = parseAmountPresets(text);
-    if (!v) return sendMessageWithButtons("Input tidak valid, tidak ada yang diubah.", [MENU_ROW]);
-    const s = loadSettings();
-    s.amountPresets = v;
-    saveSettings(s);
-    return showSettings();
-  };
-  return sendMessage(`Ketik preset amount baru, angka SOL dipisah spasi (maks ${MAX_PRESETS}), mis: 0.5 1 2`);
+// After a valid value: the prompt, the typed reply and the old Settings screen are removed and a
+// fresh Settings screen is sent at the bottom with a ✅ line, so the save is always visible.
+// An invalid value keeps the prompt open and says why.
+function askPreset(msg, prompt, parse, save, saved) {
+  const settingsId = msg?.messageId || null;
+  return sendMessage(prompt).then((p) => {
+    const promptId = p?.result?.message_id;
+    const handler = async (text, incoming) => {
+      await deleteMessage(incoming?.message_id).catch(() => null);
+      const v = parse(text);
+      if (!v) {
+        getSession().awaitingText = handler;
+        return sendMessage("❌ Format salah, belum disimpan. Ketik lagi, contoh di pesan atas.");
+      }
+      const st = loadSettings();
+      save(st, v);
+      saveSettings(st);
+      await deleteMessage(promptId).catch(() => null);
+      if (settingsId) await deleteMessage(settingsId).catch(() => null);
+      return sendMessageWithButtons(`✅ ${saved(v)}\n\n${settingsText()}`, settingsButtons());
+    };
+    getSession().awaitingText = handler;
+    return p;
+  });
 }
 
-async function editRanges() {
-  getSession().awaitingText = async (text) => {
-    const v = parseRangePresets(text);
-    if (!v) return sendMessageWithButtons("Input tidak valid, tidak ada yang diubah.", [MENU_ROW]);
-    const s = loadSettings();
-    s.rangePresets = v;
-    saveSettings(s);
-    return showSettings();
-  };
-  return sendMessage(`Ketik preset range baru (persen di bawah harga), dipisah spasi (maks ${MAX_PRESETS}), mis: -30% -50% -70%\nMau tambah di atas harga: -30%+5`);
+export function editAmounts(msg) {
+  return askPreset(msg,
+    `Ketik preset amount baru, angka SOL dipisah spasi (maks ${MAX_PRESETS}), mis: 0.5 1 2`,
+    parseAmountPresets,
+    (st, v) => { st.amountPresets = v; },
+    (v) => `Amount presets disimpan: ${v.join(", ")} SOL`);
+}
+
+export function editRanges(msg) {
+  return askPreset(msg,
+    `Ketik preset range baru (persen di bawah harga), dipisah spasi (maks ${MAX_PRESETS}), mis: -30% -50% -70%\nMau tambah di atas harga: -30%+5`,
+    parseRangePresets,
+    (st, v) => { st.rangePresets = v; },
+    (v) => `Range presets disimpan: ${v.map(rangePresetLabel).join(", ")}`);
 }
 
 export function registerSettingsFlow({ commandHandlers, callbackHandlers }) {

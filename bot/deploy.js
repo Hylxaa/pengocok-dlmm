@@ -2,7 +2,7 @@ import { sendMessage, sendMessageWithButtons, editMessageWithButtons, sendHtmlWi
 import { searchPools, searchProPools, getActiveBin, deployPosition } from "../engine/dlmm.js";
 import { getWalletBalances } from "../engine/wallet.js";
 import { loadSettings, saveSettings, addPosition } from "../store.js";
-import { getSession, resetSession } from "./session.js";
+import { getSession, resetSession, resetSession as resetSessionNow } from "./session.js";
 import config from "../config.js";
 import { fmtNum, fmtUsd, shortAddr, solscanTx, strategyLabel } from "./format.js";
 import { renderPoolCard } from "./pool-card.js";
@@ -505,6 +505,9 @@ async function onConfirm(msg, _arg, mainMenu) {
   const d = s.data;
   if (s.step !== "dep_confirm" || !d.pool) return sendMessage("Sesi kadaluarsa — mulai lagi dari /menu.");
   s.step = "dep_sending";
+  // Other taps keep working while the tx is in flight; reset only if this deploy still owns
+  // the session (bos may have opened another flow meanwhile).
+  const resetSession = () => { if (getSession().data === d) resetSessionNow(); };
   await editMessageWithButtons("⏳ Mengirim transaksi deploy…", msg.messageId, []);
   const pro = d.pool.kind === "pro";
   const res = pro

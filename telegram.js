@@ -237,6 +237,43 @@ export async function answerCallbackQuery(callbackQueryId, text = "") {
 }
 
 // ─── Long polling ────────────────────────────────────────────────
+// Every update is handled in arrival order on one lane, like before (a reply typed after a
+// prompt always runs after the tap that opened the prompt). The difference: actions that send
+// transactions (deploy, exit, claim, reposition, withdraw & add) start in order but then run on
+// their own, so a 30-60 s exit no longer freezes every other button. A second tap on the same
+// action message waits for the first.
+const SLOW_ACTION = /^(dep:go|pos:xg|pos:xsg|pos:cg|pos:cs|pos:rpg|flip:g)(:|$)/;
+let mainLane = Promise.resolve();
+const actionLanes = new Map();
+
+export const isSlowAction = (data) => SLOW_ACTION.test(String(data || ""));
+
+export function laneKey(update) {
+  const m = update.callback_query?.message;
+  return m ? `msg:${m.message_id}` : "text";
+}
+
+const swallow = (e) => log("telegram_error", `handler: ${e?.message || e}`);
+
+/** Queue one update. Returns a promise that settles when its handler finished. */
+export function dispatch(update, job) {
+  if (!isSlowAction(update.callback_query?.data)) {
+    const run = mainLane.then(job).catch(swallow);
+    mainLane = run;
+    return run;
+  }
+  const key = laneKey(update);
+  let finished;
+  // Start in order (the handler reads the session synchronously), but do not hold the lane.
+  mainLane = mainLane.then(() => {
+    const prev = actionLanes.get(key) || Promise.resolve();
+    finished = prev.then(job).catch(swallow);
+    actionLanes.set(key, finished);
+    finished.finally(() => { if (actionLanes.get(key) === finished) actionLanes.delete(key); });
+  });
+  return mainLane.then(() => finished);
+}
+
 async function poll(onMessage) {
   while (_polling) {
     try {
@@ -256,31 +293,35 @@ async function poll(onMessage) {
             text: callback.data,
           };
           if (!isAuthorizedIncomingMessage(callbackMsg)) continue;
-          await onMessage({
+          // Toast-style handlers (pos:soon) answer with their own text later.
+          const answered = !/^(pos:soon|dep:nop)/.test(callback.data);
+          if (answered) answerCallbackQuery(callback.id).catch(() => null);
+          dispatch(update, () => onMessage({
+            answered,
             ...callbackMsg,
             isCallback: true,
             callbackQueryId: callback.id,
             callbackData: callback.data,
             messageId: callback.message.message_id,
             isPhoto: Boolean(callback.message.photo),
-          });
+          }));
           continue;
         }
         const msg = update.message;
         // Photos are accepted only while a prompt asks for one (e.g. card background).
         if (msg?.photo?.length && !msg.text) {
           if (!isAuthorizedIncomingMessage(msg)) continue;
-          await onMessage({ ...msg, text: "", photoFileId: msg.photo.at(-1).file_id });
+          dispatch(update, () => onMessage({ ...msg, text: "", photoFileId: msg.photo.at(-1).file_id }));
           continue;
         }
         if (msg?.document && /^image\//.test(msg.document.mime_type || "") && !msg.text) {
           if (!isAuthorizedIncomingMessage(msg)) continue;
-          await onMessage({ ...msg, text: "", photoFileId: msg.document.file_id });
+          dispatch(update, () => onMessage({ ...msg, text: "", photoFileId: msg.document.file_id }));
           continue;
         }
         if (!msg?.text) continue;
         if (!isAuthorizedIncomingMessage(msg)) continue;
-        await onMessage(msg);
+        dispatch(update, () => onMessage(msg));
       }
     } catch (e) {
       if (!e.message?.includes("aborted")) {
