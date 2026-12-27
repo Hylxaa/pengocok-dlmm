@@ -520,6 +520,9 @@ export async function searchPools({ query, limit = 10 }) {
       fee_pct: p.pool_config?.base_fee_pct ?? p.base_fee_percentage ?? p.fee_pct,
       tvl: p.tvl ?? p.liquidity,
       volume_24h: p.volume?.["24h"] ?? p.volume?.h24 ?? p.trade_volume_24h,
+      fees_24h: p.fees?.["24h"] ?? null,
+      // 0 = InputOnly (fee in whichever token enters the swap: base + quote), 1 = OnlyY (quote only)
+      collect_fee_mode: p.pool_config?.collect_fee_mode ?? null,
       token_x: { symbol: p.mint_x_symbol ?? p.token_x?.symbol, mint: p.mint_x ?? p.token_x?.address },
       token_y: { symbol: p.mint_y_symbol ?? p.token_y?.symbol, mint: p.mint_y ?? p.token_y?.address },
     })),
@@ -544,6 +547,9 @@ export async function searchProPools({ query, limit = 10 }) {
       fee_pct: p.pool_config?.base_fee_pct ?? null,
       tvl: p.tvl,
       volume_24h: p.volume?.["24h"] ?? null,
+      fees_24h: p.fees?.["24h"] ?? null,
+      // 0 = OutputToken (fee in X or Y depending on direction: base + quote), 1 = OnlyY (quote only)
+      collect_fee_mode: p.pool_config?.collect_fee_mode ?? null,
       token_x: { symbol: p.token_x?.symbol, mint: p.token_x?.address },
       token_y: { symbol: p.token_y?.symbol, mint: p.token_y?.address },
     })),

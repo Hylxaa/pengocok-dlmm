@@ -40,7 +40,15 @@ const usd = (v) => {
 };
 const pct = (v) => (v == null || !Number.isFinite(Number(v)) ? "-" : `${Number(Number(v).toFixed(2))}%`);
 
-const ROW_H = 92, HEAD_H = 150, COL_HEAD = 64, PAD = 40, GAP = 24;
+/** Which token LPs earn fees in (pool_config.collect_fee_mode): 1 = token Y only, else both. */
+export function feeModeLabel(p) {
+  const mode = p?.collect_fee_mode;
+  if (mode === 1) return `Quote only${p.token_y?.symbol ? ` (${p.token_y.symbol})` : ""}`;
+  if (mode === 0) return "Base + Quote";
+  return null;
+}
+
+const ROW_H = 128, HEAD_H = 150, COL_HEAD = 64, PAD = 40, GAP = 24;
 
 function drawColumn(ctx, x, y, w, title, accent, pools, start, kind, maxTvl) {
   // column header (colored dot instead of emoji: the server has no color-emoji font)
@@ -86,14 +94,28 @@ function drawColumn(ctx, x, y, w, title, accent, pools, start, kind, maxTvl) {
     ctx.font = `600 16px ${FONT}`;
     const step = kind === "pro" ? `Tick ${p.tick_spacing ?? "-"}` : `Bin ${p.bin_step ?? "-"}`;
     ctx.fillText(`${step}  ·  Fee ${pct(p.fee_pct)}`, x + 72, cy + 62);
-    // TVL / Vol on the right
+    // fee token pill: Base + Quote / Quote only
+    const mode = feeModeLabel(p);
+    if (mode) {
+      ctx.font = `700 14px ${FONT}`;
+      const tw = ctx.measureText(mode).width;
+      roundRect(ctx, x + 72, cy + 74, tw + 20, 24, 12);
+      ctx.fillStyle = p.collect_fee_mode === 1 ? "rgba(122,167,255,0.18)" : "rgba(79,227,176,0.16)";
+      ctx.fill();
+      ctx.fillStyle = p.collect_fee_mode === 1 ? BLUE : GREEN;
+      ctx.fillText(mode, x + 82, cy + 91);
+    }
+    // TVL / Vol 24h / Fee 24h on the right
     ctx.textAlign = "right";
     ctx.fillStyle = "#FFFFFF";
     ctx.font = `800 22px ${FONT}`;
     ctx.fillText(`TVL ${usd(p.tvl)}`, x + w - 16, cy + 36);
-    ctx.fillStyle = MUTED;
+    ctx.fillStyle = LABEL;
     ctx.font = `600 16px ${FONT}`;
     ctx.fillText(`Vol 24h ${usd(p.volume_24h)}`, x + w - 16, cy + 62);
+    ctx.fillStyle = accent;
+    ctx.font = `700 16px ${FONT}`;
+    ctx.fillText(`Fee 24h ${usd(p.fees_24h)}`, x + w - 16, cy + 88);
     ctx.textAlign = "left";
     // TVL bar relative to the largest pool on the card
     const share = maxTvl > 0 ? Math.max(0, Math.min(1, (Number(p.tvl) || 0) / maxTvl)) : 0;

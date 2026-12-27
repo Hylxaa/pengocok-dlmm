@@ -58,3 +58,13 @@ test("'<$1' is escaped and only b/i tags remain", () => {
   assert.match(html, /Tidak ada pool DLMM<\/i>/);
   for (const m of html.matchAll(/<(\/?)([^>\s]*)/g)) assert.ok(["b", "i"].includes(m[2]), `bad tag <${m[1]}${m[2]}`);
 });
+
+test("pool details: fee token mode label + 24h fees in the text list", async () => {
+  const { feeModeLabel } = await import("../bot/pool-card.js");
+  assert.equal(feeModeLabel({ collect_fee_mode: 0 }), "Base + Quote");
+  assert.equal(feeModeLabel({ collect_fee_mode: 1, token_y: { symbol: "SOL" } }), "Quote only (SOL)");
+  assert.equal(feeModeLabel({}), null, "unknown mode shows nothing instead of guessing");
+  const html = poolListHtml([P("a", 5000, { bin_step: 100, fee_pct: 2, volume_24h: 4537, fees_24h: 258, collect_fee_mode: 1, token_y: { symbol: "SOL" } })], []);
+  assert.match(html, /Quote only \(SOL\)/);
+  assert.match(html, /Fee 24h <b>\$258<\/b>/);
+});

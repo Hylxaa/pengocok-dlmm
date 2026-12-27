@@ -5,7 +5,7 @@ import { loadSettings, saveSettings, addPosition } from "../store.js";
 import { getSession, resetSession, resetSession as resetSessionNow } from "./session.js";
 import config from "../config.js";
 import { fmtNum, fmtUsd, shortAddr, solscanTx, strategyLabel } from "./format.js";
-import { renderPoolCard } from "./pool-card.js";
+import { renderPoolCard, feeModeLabel } from "./pool-card.js";
 import { getActiveColumnPro, deployPositionPro } from "../engine/dlmmPro.js";
 import { log } from "../logger.js";
 import { MAX_PRESETS, parseAmountPresets, parseRangePresets, rangePresetLabel, isRangePreset } from "./presets.js";
@@ -123,7 +123,8 @@ export function poolListHtml(classic, pro, errors = []) {
   let n = 0;
   const entry = (p, stepLine) => {
     n += 1;
-    out.push(`${n}. <b>${esc(p.name)}</b>`, `  ├ ${stepLine} · Base fee <b>${pct(p.fee_pct)}</b>`, `  └ TVL <b>${esc(compactUsd(p.tvl))}</b> · Vol 24h <b>${esc(compactUsd(p.volume_24h))}</b>`, "");
+    const mode = feeModeLabel(p);
+    out.push(`${n}. <b>${esc(p.name)}</b>`, `  ├ ${stepLine} · Base fee <b>${pct(p.fee_pct)}</b>${mode ? ` · ${esc(mode)}` : ""}`, `  └ TVL <b>${esc(compactUsd(p.tvl))}</b> · Vol 24h <b>${esc(compactUsd(p.volume_24h))}</b> · Fee 24h <b>${esc(compactUsd(p.fees_24h))}</b>`, "");
   };
   out.push("📊 <b>DLMM</b>");
   if (classic.length) classic.forEach((p) => entry(p, `Bin step <b>${p.bin_step ?? "-"}</b>`));
