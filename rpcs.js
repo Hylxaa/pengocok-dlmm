@@ -228,14 +228,36 @@ const isBehind = (body) => (Array.isArray(body) ? body : [body]).some((r) => r?.
  * each confirmed tx. While the node answering is behind the floor, the same request is
  * repeated (another node behind the same URL usually has it) for up to `waitMs`.
  */
+/** Slot a getLatestBlockhash answer was read at (0 when not one). */
+function blockhashSlot(req, parsed) {
+  if (req?.method !== "getLatestBlockhash") return 0;
+  return Number(parsed?.result?.context?.slot) || 0;
+}
+
 export function makeFloorFetch(innerFetch, state, { waitMs = 15_000, delayMs = 400 } = {}) {
+  // A blockhash only exists on nodes that reached the slot it was read at. Raising the floor
+  // to that slot makes the simulate/send that uses it go to a node that knows it; otherwise a
+  // lagging node behind the same URL answers "Blockhash not found".
+  const learn = async (res, reqs) => {
+    if (!reqs.some((r) => r?.method === "getLatestBlockhash")) return res;
+    const text = await res.text();
+    let parsed = null;
+    try { parsed = JSON.parse(text); } catch {}
+    (Array.isArray(parsed) ? parsed : [parsed]).forEach((x, i) => {
+      const slot = blockhashSlot(reqs[i] ?? reqs[0], x);
+      if (slot > state.floor) state.floor = slot;
+    });
+    return new Response(text, { status: res.status, statusText: res.statusText, headers: { "content-type": "application/json" } });
+  };
   return async function floorFetch(endpoint, init) {
-    if (!(state.floor > 0) || typeof init?.body !== "string") return innerFetch(endpoint, init);
+    if (typeof init?.body !== "string") return innerFetch(endpoint, init);
     let body;
     try { body = JSON.parse(init.body); } catch { return innerFetch(endpoint, init); }
-    const reqs = Array.isArray(body) ? body : [body];
+    const all = Array.isArray(body) ? body : [body];
+    if (!(state.floor > 0)) return learn(await innerFetch(endpoint, init), all);
+    const reqs = all;
     const patched = reqs.map((r) => withMinContextSlot(r, state.floor));
-    if (patched.every((r, i) => r === reqs[i])) return innerFetch(endpoint, init);
+    if (patched.every((r, i) => r === reqs[i])) return learn(await innerFetch(endpoint, init), reqs);
     const next = { ...init, body: JSON.stringify(Array.isArray(body) ? patched : patched[0]) };
     const end = Date.now() + waitMs;
     for (;;) {
@@ -244,6 +266,10 @@ export function makeFloorFetch(innerFetch, state, { waitMs = 15_000, delayMs = 4
       let parsed = null;
       try { parsed = JSON.parse(text); } catch {}
       if (!parsed || !isBehind(parsed) || Date.now() >= end) {
+        (Array.isArray(parsed) ? parsed : [parsed]).forEach((x, i) => {
+          const slot = blockhashSlot(reqs[i] ?? reqs[0], x);
+          if (slot > state.floor) state.floor = slot;
+        });
         // Body was read as text: rebuild the Response without the original length/encoding headers.
         return new Response(text, { status: res.status, statusText: res.statusText, headers: { "content-type": "application/json" } });
       }

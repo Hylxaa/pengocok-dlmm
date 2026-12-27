@@ -74,3 +74,13 @@ test("reposition ranges keep the width and sit next to the price on the right si
   assert.deepEqual(classicRepositionBins({ active: 100, bins: 30, side: "y" }), { min: 71, max: 100 });
   assert.deepEqual(classicRepositionBins({ active: 100, bins: 30, side: "x" }), { min: 101, max: 130 });
 });
+
+test("Pro deploy rebuilds on a preflight 'Blockhash not found' (nothing was sent)", async () => {
+  const { retryOnPriceMove, isStaleBlockhash } = await import("../engine/dlmmPro.js");
+  assert.ok(isStaleBlockhash(new Error("Simulation failed. \nMessage: Transaction simulation failed: Blockhash not found.")));
+  assert.ok(!isStaleBlockhash(new Error("block height exceeded")), "expiry after send is not retried");
+  let n = 0;
+  const out = await retryOnPriceMove(async () => { if (++n === 1) throw new Error("Simulation failed. Message: Transaction simulation failed: Blockhash not found."); return "ok"; }, { delayMs: 1 });
+  assert.equal(out, "ok");
+  assert.equal(n, 2);
+});

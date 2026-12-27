@@ -198,3 +198,25 @@ test("pinned connection raises the floor from each confirmed tx and sends it on 
   c.raiseMinContextSlot(100);
   assert.equal(c.minContextSlot(), 4242, "floor never goes down");
 });
+
+test("blockhash read raises the slot floor, so the send goes to a node that knows it", async () => {
+  const state = { floor: 0 };
+  const seen = [];
+  let behind = 1;
+  const inner = async (_u, init) => {
+    const b = JSON.parse(init.body);
+    seen.push(b);
+    if (b.method === "getLatestBlockhash") return new Response(JSON.stringify({ jsonrpc: "2.0", id: b.id, result: { context: { slot: 900 }, value: { blockhash: "BH", lastValidBlockHeight: 1 } } }));
+    if (b.params?.[1]?.minContextSlot && behind-- > 0) return new Response(JSON.stringify({ jsonrpc: "2.0", id: b.id, error: { code: -32016, message: "Minimum context slot has not been reached" } }));
+    return new Response(JSON.stringify({ jsonrpc: "2.0", id: b.id, result: "SIG" }));
+  };
+  const f = r.makeFloorFetch(inner, state, { delayMs: 1 });
+  const bh = await (await f("x", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "getLatestBlockhash", params: [{ commitment: "confirmed" }] }) })).json();
+  assert.equal(bh.result.value.blockhash, "BH", "response still readable after peeking");
+  assert.equal(state.floor, 900);
+  const sent = await (await f("x", { method: "POST", body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "sendTransaction", params: ["TX", { encoding: "base64" }] }) })).json();
+  assert.equal(sent.result, "SIG");
+  const sends = seen.filter((b) => b.method === "sendTransaction");
+  assert.equal(sends.length, 2, "lagging node asked again");
+  assert.ok(sends.every((b) => b.params[1].minContextSlot === 900));
+});

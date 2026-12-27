@@ -641,12 +641,17 @@ export const DEPLOY_ATTEMPTS = 3;
  * Retry `once()` with a fresh quote while the price keeps moving into the range.
  * `once` throws with `positionLeftOpen` when a position stayed on-chain; that is never retried.
  */
+/** Preflight rejected an unknown/expired blockhash: nothing was sent, safe to rebuild. */
+export function isStaleBlockhash(e) {
+  return /Blockhash not found|BlockhashNotFound/i.test(`${e?.message || ""}`) && /Simulation failed|simulation failed/.test(`${e?.message || ""}`);
+}
+
 export async function retryOnPriceMove(once, { attempts = DEPLOY_ATTEMPTS, delayMs = 400, onRetry = () => {} } = {}) {
   for (let attempt = 1; ; attempt++) {
     try {
       return await once(attempt);
     } catch (e) {
-      if (attempt >= attempts || !isPriceMoved(e) || e.positionLeftOpen) throw e;
+      if (attempt >= attempts || !(isPriceMoved(e) || isStaleBlockhash(e)) || e.positionLeftOpen) throw e;
       onRetry(attempt, e);
       await sleep(delayMs);
     }
@@ -741,7 +746,9 @@ export async function deployPositionPro({ pool_address, amount_sol, strategy, do
     };
 
     const { q, position, nft } = await retryOnPriceMove(once, {
-      onRetry: (attempt) => log("deploy_pro", `harga masuk range sebelum tx landing (attempt ${attempt}), quote ulang`),
+      onRetry: (attempt, e) => log("deploy_pro", isStaleBlockhash(e)
+        ? `blockhash belum dikenal node RPC (attempt ${attempt}), kirim ulang`
+        : `harga masuk range sebelum tx landing (attempt ${attempt}), quote ulang`),
     });
     const dec = mintX.decimals - mintY.decimals;
     const price = (t) => 1.0001 ** t * 10 ** dec;

@@ -160,3 +160,10 @@ test("reposition summary follows the Positions in-range flag (Pro edge column = 
   assert.equal(pos.repositionSummary({ kind: "pro", in_range: false, active_tick: -50000, lower_tick: -53248, upper_tick: -51200 }).side, "y");
   assert.equal(pos.repositionSummary({ kind: "pro", in_range: false, active_tick: -54000, lower_tick: -53248, upper_tick: -51200 }).side, "x");
 });
+
+test("exit and card read the position fresh from chain, not the cached screen", async () => {
+  const src = (await import("node:fs")).readFileSync(new URL("../bot/positions.js", import.meta.url), "utf8");
+  const body = (name) => src.slice(src.indexOf(`async function ${name}(`), src.indexOf("\n}\n", src.indexOf(`async function ${name}(`)));
+  for (const fn of ["doExit", "confirmExit", "onCard"]) assert.ok(body(fn).includes("freshPosition(a)"), `${fn} uses a fresh snapshot`);
+  assert.ok(body("freshPosition").includes("findPosition(a, true)"));
+});

@@ -343,8 +343,19 @@ async function sellClaimed(p, mint, before) {
   }
 }
 
+/** Fresh on-chain snapshot of a position; falls back to the cached list if the scan fails. */
+async function freshPosition(a) {
+  try {
+    const p = await findPosition(a, true);
+    if (p) return p;
+  } catch (e) {
+    log("positions_warn", `fresh scan ${a.slice(0, 8)}: ${e.message}`);
+  }
+  return findPosition(a);
+}
+
 async function confirmExit(msg, a, sell) {
-  const p = await findPosition(a);
+  const p = await freshPosition(a);
   if (!p) return showPositions(msg.messageId);
   return editHtmlWithButtons([
     `⚠️ <b>${sell ? "EXIT & SELL" : "EXIT"} ${esc(positionName(p))}?</b>`,
@@ -443,9 +454,11 @@ async function sendCard(p, title, opts = {}) {
 }
 
 async function doExit(msg, a, sell) {
-  const p = await findPosition(a);
-  if (!p) return showPositions(msg.messageId);
   await editHtmlWithButtons("⏳ Closing position…", msg.messageId, []);
+  // Value / PnL / fees are read again right before the close: the card and history must show
+  // the position as it was at exit, not the numbers from whenever the screen was last opened.
+  const p = await freshPosition(a);
+  if (!p) return showPositions(msg.messageId);
   // Exit & Sell: read the token balance BEFORE closing, so only what the exit adds gets sold.
   const mint = sell && p.base_mint ? normalizeMint(p.base_mint) : null;
   let before = null;
@@ -487,7 +500,7 @@ async function doExit(msg, a, sell) {
 }
 
 async function onCard(msg, a) {
-  const p = await findPosition(a);
+  const p = await freshPosition(a);
   if (!p) return showPositions(msg.messageId);
   if (!(await sendCard(p, "PnL"))) await sendMessage("⚠️ Card gagal dibuat.");
   return null;
