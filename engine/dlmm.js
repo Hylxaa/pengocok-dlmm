@@ -865,29 +865,36 @@ export async function repositionClassic({ position_address, pool_address, strate
   const data = pos.positionData;
   const lower = data?.lowerBinId, upper = data?.upperBinId;
   if (!Number.isFinite(lower) || !Number.isFinite(upper)) return { success: false, error: "Range posisi tidak terbaca." };
-  if (pool.lbPair.tokenYMint.toString() !== "So11111111111111111111111111111111111111112") return { success: false, error: "Reposition cuma untuk pool XXX-SOL." };
   const active = (await pool.getActiveBin()).binId;
   const side = active > upper ? "y" : active < lower ? "x" : null;
   if (!side) return { success: false, error: "Posisi masih in range, tidak perlu reposition." };
   // Width: the old range unless bos picked another one on the confirm screen (max 1400 bins/position).
   const bins = Number(binsOverride) > 0 ? Math.min(1400, Math.round(Number(binsOverride))) : upper - lower + 1;
-  const plan = { kind: "dlmm", side, bins, strategy: strat, old_range: [lower, upper] };
+  // Quote = token Y (SOL, USDC, ...). Native SOL is measured in lamports; any other quote by its token balance.
+  const mintY = pool.lbPair.tokenYMint;
+  const quoteSol = mintY.toString() === "So11111111111111111111111111111111111111112";
+  const plan = { kind: "dlmm", side, bins, strategy: strat, old_range: [lower, upper], quote_sol: quoteSol };
   if (process.env.DRY_RUN === "true") return { success: true, dry_run: true, plan };
 
   const wallet = getWallet();
   const me = wallet.publicKey;
   const mintX = pool.lbPair.tokenXMint;
-  const tokenX = async () => {
-    const r = await conn.getTokenAccountsByOwner(me, { mint: mintX }, "confirmed");
+  const tokenOf = (mint) => async () => {
+    const r = await conn.getTokenAccountsByOwner(me, { mint }, "confirmed");
     return r.value.reduce((t, a) => t + a.account.data.readBigUInt64LE(64), 0n);
   };
-  const before = side === "x" ? await tokenX() : BigInt(await conn.getBalance(me, "confirmed"));
+  const tokenX = tokenOf(mintX), tokenY = tokenOf(mintY);
+  const lamports = async () => BigInt(await conn.getBalance(me, "confirmed"));
+  const readSide = side === "x" ? tokenX : quoteSol ? lamports : tokenY;
+  const before = await readSide();
+  if (!quoteSol && side === "y" && (await lamports()) < 100_000_000n) {
+    return { success: false, error: "SOL di wallet kurang dari 0.1 buat sewa posisi baru + fee. Isi SOL dulu, posisi belum disentuh.", plan };
+  }
   const close = await closePosition({ position_address, pool_address, conn });
   if (!close.success) return { success: false, error: `Exit gagal: ${close.error}`, plan };
-  const afterLamports = BigInt(await conn.getBalance(me, "confirmed"));
-  let amount = side === "x" ? (await tokenX()) - before : afterLamports - before;
-  if (side === "y") {
-    const free = afterLamports - 100_000_000n; // keep ~0.1 SOL for position + bin rent and fees
+  let amount = (await readSide()) - before;
+  if (side === "y" && quoteSol) {
+    const free = (await lamports()) - 100_000_000n; // keep ~0.1 SOL for position + bin rent and fees
     if (amount > free) amount = free;
   }
   if (amount <= 0n) {

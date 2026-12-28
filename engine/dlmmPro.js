@@ -686,7 +686,9 @@ export async function deployPositionPro({ pool_address, amount_sol, strategy, do
     const c = await proClient(conn);
     const poolPk = new PublicKey(pool_address);
     const first = await c.state.fetchPool(poolPk);
-    if (first.tokenYMint.toBase58() !== SOL_MINT) throw new Error("Deploy Pro cuma untuk pool XXX-SOL (SOL di sisi quote)");
+    // Deploy from the panel spends SOL, so it needs a SOL quote. Reposition passes a raw amount
+    // of whatever came out of the old position, so any quote (USDC, ...) is fine there.
+    if (raw == null && first.tokenYMint.toBase58() !== SOL_MINT) throw new Error("Deploy Pro cuma untuk pool XXX-SOL (SOL di sisi quote)");
     const tokenXProgram = s.getTokenProgram(first.tokenXFlag);
     const tokenYProgram = s.getTokenProgram(first.tokenYFlag);
     const [mintX, mintY] = await Promise.all([mintInfo(conn, first.tokenXMint, tokenXProgram), mintInfo(conn, first.tokenYMint, tokenYProgram)]);
@@ -1149,7 +1151,6 @@ export async function repositionPro({ position_address, pool_address, strategy, 
   }
   const funded = st.slots.filter((x) => x.unlocked > 0n || x.locked > 0n);
   if (!funded.length) return { success: false, error: "Posisi kosong, tidak ada yang dipindah." };
-  if (st.pool.tokenYMint.toBase58() !== SOL_MINT) return { success: false, error: "Reposition Pro cuma untuk pool XXX-SOL." };
   const lower = Math.min(...funded.map((x) => x.lower));
   const upper = Math.max(...funded.map((x) => x.upper));
   const sp = st.spacing;
@@ -1159,18 +1160,22 @@ export async function repositionPro({ position_address, pool_address, strategy, 
   if (!side) return { success: false, error: "Posisi masih in range, tidak perlu reposition." };
   const columns = Number(columnsOverride) > 0 ? Math.round(Number(columnsOverride)) : (upper - lower) / sp;
   const strat = STRATEGY_TYPES[strategy] ? strategy : "spot";
-  const plan = { kind: "pro", side, columns, strategy: strat, old_range: [lower, upper] };
+  const quoteSol = st.pool.tokenYMint.toBase58() === SOL_MINT;
+  const plan = { kind: "pro", side, columns, strategy: strat, old_range: [lower, upper], quote_sol: quoteSol };
   if (process.env.DRY_RUN === "true") return { success: true, dry_run: true, plan };
 
   const wallet = getActiveKeypair();
   const me = wallet.publicKey;
   const before = await walletAmounts(conn, me, st);
+  if (!quoteSol && side === "y" && before.lamports < RENT_RESERVE + 40_000_000n) {
+    return { success: false, error: "SOL di wallet kurang buat sewa posisi baru + fee. Isi SOL dulu, posisi belum disentuh.", plan };
+  }
   const close = await closePositionPro({ position_address, pool_address, conn });
   if (!close.success) return { success: false, error: `Exit gagal: ${close.error}`, plan };
   const after = await walletAmounts(conn, me, st);
-  // SOL side: keep rent + fees free in the wallet (the new position pays its own rent).
-  let amount = side === "x" ? after.x - before.x : after.lamports - before.lamports;
-  if (side === "y") {
+  // Quote side: SOL in lamports (keep rent + fees free), any other quote (USDC, ...) by token balance.
+  let amount = side === "x" ? after.x - before.x : after.y - before.y;
+  if (side === "y" && quoteSol) {
     const free = after.lamports - RENT_RESERVE - 40_000_000n; // ~0.04 SOL for the new NFT/slots
     if (amount > free) amount = free;
   }

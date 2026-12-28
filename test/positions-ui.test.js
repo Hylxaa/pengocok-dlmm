@@ -186,3 +186,13 @@ test("reposition plan: same width by default, % range converts per side, matches
   const pe = proRepositionTicks({ cur: -51000, spacing: 256, columns: 8, side: "x" });
   assert.deepEqual([pp.lower, pp.upper], [pe.lower, pe.upper]);
 });
+
+test("reposition on a USDC pool: the confirm text names the real quote token", async () => {
+  const pos = await import("../bot/positions.js");
+  assert.equal(pos.quoteSymbol({ pool_name: "RUSH-USDC" }), "USDC");
+  assert.equal(pos.quoteSymbol({ pair: "GOAT-SOL" }), "SOL");
+  assert.equal(pos.quoteSymbol({}), "SOL");
+  const s = pos.repositionSummary({ pool_name: "RUSH-USDC", active_bin: -10, lower_bin: -100, upper_bin: -20 }, "spot");
+  assert.equal(s.side, "y");
+  assert.match(s.text, /isinya USDC/);
+});

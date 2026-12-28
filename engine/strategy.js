@@ -42,18 +42,39 @@ export function strategyFromIx(decoded) {
 }
 
 /**
- * Pro positions: compare liquidity near the price with liquidity far from it.
- * Far side heavier = Bid-Ask, near side heavier = Curve, about flat = Spot.
+ * Pro positions: Meteora web stacks several ranges on top of each other (Bid-Ask = 8 ranges
+ * sharing the edge far from price, Curve = 8 sharing the edge at price, Spot = 1), each with the
+ * same liquidity. So the shape is the summed depth per price segment, not the liquidity of each
+ * range. Deeper far from price = Bid-Ask (Wave when the layers carry different weights), deeper
+ * near price = Curve, flat = Spot.
  */
 export function strategyFromShape(ranges, currentTick) {
-  const list = (ranges || []).map((r) => ({ d: Math.abs((r.lower + r.upper) / 2 - currentTick), l: Number(r.liquidity) }))
-    .filter((r) => Number.isFinite(r.l) && r.l > 0).sort((a, b) => a.d - b.d);
-  if (list.length < 3) return list.length ? "spot" : null;
-  const k = Math.max(1, Math.floor(list.length / 3));
-  const avg = (xs) => xs.reduce((t, x) => t + x.l, 0) / xs.length;
-  const ratio = avg(list.slice(-k)) / avg(list.slice(0, k));
-  if (ratio > 1.5) return "bid_ask";
-  if (ratio < 1 / 1.5) return "curve";
+  const list = (ranges || []).map((r) => ({ lower: Number(r.lower), upper: Number(r.upper), l: Number(r.liquidity) }))
+    .filter((r) => Number.isFinite(r.l) && r.l > 0 && r.upper > r.lower);
+  if (!list.length) return null;
+  if (list.length === 1) return "spot";
+  const edges = [...new Set(list.flatMap((r) => [r.lower, r.upper]))].sort((a, b) => a - b);
+  const segs = [];
+  for (let k = 0; k < edges.length - 1; k++) {
+    const a = edges[k], b = edges[k + 1];
+    const depth = list.filter((r) => r.lower <= a && r.upper >= b).reduce((t, r) => t + r.l, 0);
+    if (depth > 0) segs.push({ d: Math.abs((a + b) / 2 - currentTick), w: b - a, depth });
+  }
+  if (segs.length < 2) return "spot";
+  segs.sort((x, y) => x.d - y.d);
+  // Compare the price-width-weighted depth of the nearest and the farthest third of the range.
+  const total = segs.reduce((t, x) => t + x.w, 0);
+  const band = (from) => {
+    let left = total / 3, sum = 0, w = 0;
+    for (const x of from) { if (left <= 0) break; const take = Math.min(x.w, left); sum += x.depth * take; w += take; left -= take; }
+    return sum / w;
+  };
+  const ratio = band([...segs].reverse()) / band(segs);
+  if (ratio > 1.3) {
+    const ls = list.map((r) => r.l), equal = Math.max(...ls) / Math.min(...ls) < 1.01;
+    return equal || list.length < 3 ? "bid_ask" : "wave";
+  }
+  if (ratio < 1 / 1.3) return "curve";
   return "spot";
 }
 

@@ -140,7 +140,7 @@ export function poolListHtml(classic, pro, errors = []) {
   rows.push(rule("DLMM · bin"));
   if (classic.length) classic.forEach((p) => line(p, p.bin_step));
   else rows.push("Tidak ada pool DLMM");
-  rows.push(rule("DLMM PRO · tick"));
+  rows.push("", "═".repeat(Math.max(...rows.map((l) => [...l].length))), "", rule("DLMM PRO · tick"));
   if (pro.length) pro.forEach((p) => line(p, p.tick_spacing));
   else rows.push("Tidak ada pool DLMM Pro");
   const out = [...head, `<pre>${esc(rows.join("\n"))}</pre>`, "Tap nomor pool di bawah untuk pilih."];

@@ -530,6 +530,9 @@ async function onPrivate(msg, a) {
 
 const repoBusy = new Set();
 
+/** Quote token of a position (the Y side): "RUSH-USDC" -> USDC, default SOL. */
+export const quoteSymbol = (p) => String(p.pool_name || p.pair || "").split(/[-/]/)[1] || "SOL";
+
 /** Plain-language side for the confirm screen. */
 export function repositionSummary(p, strategy) {
   if (p.in_range === true) return null;
@@ -537,10 +540,11 @@ export function repositionSummary(p, strategy) {
   const above = pro ? Number(p.active_tick) >= Number(p.upper_tick) : Number(p.active_bin) > Number(p.upper_bin);
   const below = pro ? Number(p.active_tick) < Number(p.lower_tick) : Number(p.active_bin) < Number(p.lower_bin);
   if (!above && !below) return null;
+  const quote = quoteSymbol(p);
   return {
     side: above ? "y" : "x",
     text: above
-      ? "Harga naik lewat range, isinya SOL. Posisi ditutup lalu dibuka lagi di BAWAH harga sekarang."
+      ? `Harga naik lewat range, isinya ${quote}. Posisi ditutup lalu dibuka lagi di BAWAH harga sekarang.`
       : "Harga turun lewat range, isinya token. Posisi ditutup lalu dibuka lagi di ATAS harga sekarang (token tidak dijual).",
     strategy: strategy || null,
   };
@@ -711,7 +715,7 @@ async function doReposition(msg, a) {
     getSession().data.posList = null;
     return sendMessageWithButtons([
       `✅ Reposition ${positionName(p)}`,
-      res.side === "y" ? "SOL dipasang lagi di bawah harga." : "Token dipasang lagi di atas harga.",
+      res.side === "y" ? `${quoteSymbol(p)} dipasang lagi di bawah harga.` : "Token dipasang lagi di atas harga.",
       `Posisi baru: ${res.position}`,
       ...oldTxs, ...(d.txs || []).map(solscanTx),
     ].join("\n"), [[{ text: "📊 Lihat posisi", callback_data: `pos:r:${res.position}` }], MENU_ROW]);
