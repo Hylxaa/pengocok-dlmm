@@ -164,7 +164,7 @@ function mapEntries(map) {
 }
 
 // ─── Build shaped position (matches getMyPositions output) ──────
-function buildPosition(f, prices, solUsd, meteora, solMode) {
+export function buildPosition(f, prices, solUsd, meteora, solMode) {
   const priceX = f.baseMint ? (prices[f.baseMint] ?? 0) : 0;
 
   const xHuman = safeNum(f.xRaw) / 10 ** f.decX;
@@ -190,7 +190,10 @@ function buildPosition(f, prices, solUsd, meteora, solMode) {
   const _trkCB = getTrackedPosition(f.position);
   const _expectSolCB = Number(_trkCB?.amount_sol) || 0;
   const _apiDepMissing = depositsSol <= 0;
-  const _apiDepIncomplete = _expectSolCB > 0 && depositsSol > 0 && depositsSol < _expectSolCB * 0.9;
+  // A deposit split over several txs (reposition, wide range) is indexed one tx at a time, so the
+  // API can briefly hold e.g. 9.18 of 9.84 SOL and show the missing 0.66 SOL as profit. Any API
+  // total below what the bot deposited is partial; above it is a real later top-up.
+  const _apiDepIncomplete = _expectSolCB > 0 && depositsSol > 0 && depositsSol < _expectSolCB * 0.999;
   const _useFallbackBasis = (_apiDepMissing || _apiDepIncomplete) && _expectSolCB > 0;
   const effDepositsSol = _useFallbackBasis ? _expectSolCB : depositsSol;
   const effDepositsUsd = _useFallbackBasis ? (solUsd > 0 ? _expectSolCB * solUsd : depositsUsd) : depositsUsd;

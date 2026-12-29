@@ -101,3 +101,15 @@ test("Pro deposit API: a hanging request does not hold the Positions screen once
   const third = await proDeposits(W, P, { fetcher: async () => { throw new Error("down"); }, fastMs: 20 });
   assert.deepEqual(third, { pos1: { d: 2 } }, "slow answer refreshed the cache; API down falls back to it");
 });
+
+test("Pro token flip re-adds every withdrawn token, not the pre-flip estimate (real 6YyT8 leftover)", async () => {
+  const { reAddAmount } = await import("../engine/dlmmPro.js");
+  // Tx 3pEGmETM: withdraw put 634859181999 token in the wallet, the kept part took 17445803124,
+  // the estimate said 528201545479, so 89211833396 (14%) stayed behind.
+  const real = { side: "token", gotX: 634859181999n, gotY: 0n, keepX: 17445803124n, keepY: 0n, planAmount: 528201545479n, ySol: true, lamports: 10_000_000_000n };
+  const amount = reAddAmount(real);
+  assert.equal(amount, 617413378875n);
+  assert.equal(real.gotX - real.keepX - amount, 0n, "nothing left in the wallet");
+  // SOL side still capped by the estimate and by free lamports.
+  assert.equal(reAddAmount({ side: "sol", gotX: 0n, gotY: 5_000_000_000n, keepX: 0n, keepY: 0n, planAmount: 4_000_000_000n, ySol: true, lamports: 20_000_000_000n }), 4_000_000_000n);
+});

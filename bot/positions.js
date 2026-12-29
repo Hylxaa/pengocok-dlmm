@@ -289,8 +289,8 @@ const backTo = (a) => [{ text: "❌ Batal", callback_data: `pos:v:${a}` }];
 async function confirmClaim(msg, a) {
   const p = await findPosition(a);
   if (!p) return showPositions(msg.messageId);
-  return editHtmlWithButtons(`💸 Claim fees <b>${esc(positionName(p))}</b>?\nUnclaimed: <b>${fmtUsd(feesUsd(p))}</b>\nClaim & Sell: fee token langsung dijual ke SOL (cuma hasil claim, token lain di wallet gak disentuh).`, msg.messageId,
-    [[{ text: "✅ Claim & Sell", callback_data: `pos:cs:${a}` }, { text: "Claim aja", callback_data: `pos:cg:${a}` }], backTo(a)]);
+  return editHtmlWithButtons(`💸 Claim fees <b>${esc(positionName(p))}</b>?\nUnclaimed: <b>${fmtUsd(feesUsd(p))}</b>\nClaim & Sell: fee token langsung di-swap ke SOL (cuma hasil claim, token lain di wallet gak disentuh).\nOnly Claim: fee masuk wallet, gak di-swap.`, msg.messageId,
+    [[{ text: "✅ Claim & Sell", callback_data: `pos:cs:${a}` }, { text: "Only Claim", callback_data: `pos:cg:${a}` }], backTo(a)]);
 }
 
 /** Raw balance of `mint` in the active wallet (all token accounts). */

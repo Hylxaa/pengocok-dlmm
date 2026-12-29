@@ -90,6 +90,23 @@ export function planProFlip(slots, cur, spacing, side) {
 }
 
 /** Token (X) fees pending on the slots a flip takes; they are claimed by the withdraw. */
+/**
+ * How much of the withdrawn asset goes back in. Token side: everything the withdraw actually put
+ * in the wallet (measured delta, so tokens already in the wallet are never touched) minus what the
+ * kept parts need. Capping it to the pre-flip estimate left tokens behind whenever the estimate
+ * ran low (real case: 89.2B of 634.9B token, 14%, stayed in the wallet and was not sold on exit).
+ * SOL side keeps the estimate cap: the lamport delta also carries refunded slot rent and fees.
+ */
+export function reAddAmount({ side, gotX, gotY, keepX, keepY, planAmount, ySol, lamports }) {
+  if (side === "token") return gotX - keepX;
+  let amount = minBig(gotY - keepY, planAmount);
+  if (ySol) {
+    const free = lamports - keepY - RENT_RESERVE;
+    if (amount > free) amount = free;
+  }
+  return amount;
+}
+
 export function takenFeeX(slots, takeIdx) {
   const take = new Set(takeIdx);
   return (slots || []).reduce((sum, s) => (take.has(s.index) ? sum + big(s.feeX) : sum), 0n);
@@ -416,11 +433,7 @@ export async function withdrawAndAddPro({ pool_address, position_address, side, 
     });
     const keepX = keep.reduce((a, k) => a + k.capX, 0n);
     const keepY = keep.reduce((a, k) => a + k.capY, 0n);
-    let amount = side === "token" ? minBig(gotX - keepX, plan.amountRaw) : minBig(gotY - keepY, plan.amountRaw);
-    if (side === "sol" && after.ySol) {
-      const free = after.lamports - keepY - RENT_RESERVE;
-      if (amount > free) amount = free;
-    }
+    let amount = reAddAmount({ side, gotX, gotY, keepX, keepY, planAmount: plan.amountRaw, ySol: after.ySol, lamports: after.lamports });
     if (lo >= hi) throw new Error(`Harga bergerak masuk ke range (tick ${fresh.cur}); aset disimpan di wallet`);
     if (amount <= 0n) throw new Error("Saldo hasil withdraw tidak terbaca");
 
