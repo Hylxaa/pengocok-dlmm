@@ -5,14 +5,16 @@ import { withdrawAndAddPro, planWithdrawAddPro, getActiveColumnPro, poolKind } f
 import { activeAddress, getKeypairFor } from "../wallets.js";
 import { getAutoCfg, setAutoCfg, removeAutoCfg, listEnabled, sidesFor, shouldFlip, moveSteps, priceMovePct, BIN_MOVE_CHOICES, MOVE_PCT_CHOICES } from "../auto-flip.js";
 import { findPosition, updatedAt } from "./positions.js";
-import { solscanTx } from "./format.js";
+import { solscanTx, strategyLabel } from "./format.js";
+import { strategyChoices, resolveStrategy, codeOf, chunk } from "./custom-strat.js";
 import { log } from "../logger.js";
 
-const STRATS = { sp: "spot", cv: "curve", ba: "bid_ask", wv: "wave" };
-const STRAT_CODE = { spot: "sp", curve: "cv", bid_ask: "ba", wave: "wv" };
-const STRAT_LABEL = { spot: "Spot", curve: "Curve", bid_ask: "Bid-Ask", wave: "Wave" };
-/** Wave exists only on DLMM Pro (Meteora web: spot, curve, bidAsk, wave). */
-const stratList = (kind) => (kind === "pro" ? ["spot", "curve", "bid_ask", "wave"] : ["spot", "curve", "bid_ask"]);
+// Strategy buttons carry a short code (built-in code or custom id); resolve to the stored key.
+const STRATS = new Proxy({}, { get: (_, code) => resolveStrategy(String(code)) });
+const STRAT_CODE = new Proxy({}, { get: (_, key) => codeOf(String(key)) || String(key) });
+const STRAT_LABEL = new Proxy({}, { get: (_, key) => strategyLabel(String(key)) });
+/** Wave and custom mixes exist only on DLMM Pro (Meteora web: spot, curve, bidAsk, wave + custom). */
+const stratList = (kind) => strategyChoices(kind).map((c) => c.key);
 const SIDE = { t: "token", s: "sol" };
 const SIDE_CODE = { token: "t", sol: "s" };
 const HEAVY = "━━━━━━━━━━━━━━━━━━━━";
@@ -58,7 +60,7 @@ export function strategyView(side, addr, kind = "dlmm") {
   return {
     text: `<b>Withdraw &amp; Add (${side === "token" ? "TOKEN" : "SOL"})</b> · choose a strategy`,
     rows: [
-      stratList(kind).map((k) => ({ text: STRAT_LABEL[k], callback_data: `flip:c:${s}:${STRAT_CODE[k]}:${addr}` })),
+      ...chunk(stratList(kind).map((k) => ({ text: STRAT_LABEL[k], callback_data: `flip:c:${s}:${STRAT_CODE[k]}:${addr}` }))),
       [{ text: "Back", callback_data: `flip:m:${addr}` }],
     ],
   };
@@ -178,7 +180,7 @@ export function autoView(addr, cfg = getAutoCfg(addr), kind = cfg.kind, spacing 
     text: lines.join("\n"),
     rows: [
       ["token", "sol", "both"].map((a) => ({ text: tick(cfg.asset === a, a === "token" ? "Token" : a === "sol" ? "SOL" : "Both"), callback_data: `fa:a:${a}:${addr}` })),
-      stratList(kind).map((s) => ({ text: tick(cfg.strategy === s, STRAT_LABEL[s]), callback_data: `fa:s:${STRAT_CODE[s]}:${addr}` })),
+      ...chunk(stratList(kind).map((s) => ({ text: tick(cfg.strategy === s, STRAT_LABEL[s]), callback_data: `fa:s:${STRAT_CODE[s]}:${addr}` }))),
       [pro
         ? { text: `Price movement · ${cfg.movePct}%`, callback_data: `fa:pm:${addr}` }
         : { text: `Bin movement · ${cfg.binMove}`, callback_data: `fa:b:${addr}` }],
@@ -232,7 +234,7 @@ async function onAsset(msg, arg) {
 
 function onStrategy(msg, arg) {
   const { codes: [st], addr } = splitArg(arg);
-  setAutoCfg(addr, { strategy: STRATS[st] });
+  if (STRATS[st]) setAutoCfg(addr, { strategy: STRATS[st] });
   return showAuto(msg, addr);
 }
 

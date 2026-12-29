@@ -275,3 +275,18 @@ test("Pro deploy cleanup only sends a bare close_position (no withdraw), never c
   const ce = src.slice(src.indexOf("export async function closeIfEmptyPro"), src.indexOf("export async function closeEmptyPro"));
   assert.doesNotMatch(ce, /removeLiquidity|claimFee/, "bare close only: the program rejects it when not empty");
 });
+
+test("a tx that landed with ExceededSlippage is a clean failure: re-quoted, never 'maybe opened' (real 2qoTfmG4)", async () => {
+  const { isLandedFailure, isPreflightReject, isPriceMoved, retryOnPriceMove } = await import("../engine/dlmmPro.js");
+  const real = new Error('Transaction 2qoTfmG4GrByLnFrGZ9TdWLCS8Vj2PkyYDELXpTC84s1BpwKBZvJ1fGPu8vrsXXmQFPz4STZ2z5whB4oWnk3kfvp resulted in an error. \nStatus: ({"err":{"InstructionError":[5,{"Custom":6019}]}}). \nCatch the SendTransactionError and call getLogs() on it for full details.');
+  assert.equal(isPreflightReject(real), false);
+  assert.equal(isLandedFailure(real), true, "landed + rejected = atomic, nothing opened");
+  assert.equal(isPriceMoved(real), true, "Custom 6019 = ExceededSlippage");
+  let n = 0;
+  assert.equal(await retryOnPriceMove(async () => { if (++n < 2) throw real; return "OK"; }, { delayMs: 1 }), "OK");
+  assert.equal(n, 2);
+  // timeouts / expired stay uncertain
+  assert.equal(isLandedFailure(new Error("Transaction was not confirmed in 30.00 seconds")), false);
+  assert.equal(isLandedFailure(new Error("Signature 5x has expired: block height exceeded.")), false);
+  assert.equal(isPriceMoved(new Error('{"Custom":60190}')), false);
+});

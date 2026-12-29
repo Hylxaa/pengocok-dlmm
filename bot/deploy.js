@@ -9,6 +9,7 @@ import { feeModeLabel } from "./pool-card.js";
 import { getActiveColumnPro, deployPositionPro } from "../engine/dlmmPro.js";
 import { log } from "../logger.js";
 import { MAX_PRESETS, parseAmountPresets, parseRangePresets, rangePresetLabel, isRangePreset } from "./presets.js";
+import { strategyChoices, resolveStrategy, chunk } from "./custom-strat.js";
 
 export { MAX_PRESETS, parseAmountPresets, parseRangePresets, rangePresetLabel, isRangePreset };
 
@@ -191,9 +192,13 @@ async function onPoolBack(msg) {
 
 // ─── Deploy panel: strategy, amount and range on one screen ─────
 
-const STRATS = [["spot", "Spot"], ["bid_ask", "Bid-Ask"], ["curve", "Curve"]];
-/** Wave only exists on DLMM Pro (Meteora web strategy list: spot, curve, bidAsk, wave). */
-const stratsFor = (pool) => (pool?.kind === "pro" ? [...STRATS, ["wave", "Wave"]] : STRATS);
+/** Wave and custom mixes only exist on DLMM Pro (Meteora web strategy list: spot, curve, bidAsk, wave + custom). */
+// Deploy panel keeps its own order (Spot, Bid-Ask, Curve, Wave), customs after.
+const DEPLOY_ORDER = ["spot", "bid_ask", "curve", "wave"];
+const stratsFor = (pool) => strategyChoices(pool?.kind)
+  .map((c, i) => ({ c, o: DEPLOY_ORDER.includes(c.key) ? DEPLOY_ORDER.indexOf(c.key) : 10 + i }))
+  .sort((x, y) => x.o - y.o)
+  .map(({ c }) => [c.key, c.label, c.code]);
 const on = (sel, label) => (sel ? `✅ ${label}` : label);
 
 /** % price drop covered by `bins` bins below the active bin: 1 - (1 + step/10000)^-bins. */
@@ -246,7 +251,7 @@ export function panelButtons(d, settings) {
   const preset = settings.rangePresets.some((x) => isRangePreset(r, x));
   const customLabel = r.type === "bin" ? `✏️ ${r.bins}b` : `✏️ ${r.pct}%`;
   return [
-    stratsFor(d.pool).map(([k, label]) => ({ text: on(d.strategy === k, label), callback_data: `dep:st:${k}` })),
+    ...chunk(stratsFor(d.pool).map(([k, label, code]) => ({ text: on(d.strategy === k, label), callback_data: `dep:st:${code}` }))),
     [
       ...settings.amountPresets.map((a, i) => ({ text: on(!amtCustom && d.amount_sol === a, `${a} SOL`), callback_data: `dep:am:${i}` })),
       { text: on(amtCustom, amtCustom ? `✏️ ${d.amount_sol}` : "✏️ SOL"), callback_data: "dep:am:c" },
@@ -327,7 +332,8 @@ const expired = () => sendMessage("Sesi kadaluarsa — mulai lagi dari /menu.");
 async function onPanelStrategy(msg, key) {
   const s = getSession();
   if (!s.data.pool) return expired();
-  if (stratsFor(s.data.pool).some(([k]) => k === key)) s.data.strategy = key;
+  const k = resolveStrategy(key);
+  if (stratsFor(s.data.pool).some(([x]) => x === k)) s.data.strategy = k;
   return showPanel(msg);
 }
 

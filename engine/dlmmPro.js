@@ -16,6 +16,7 @@ import Decimal from "decimal.js";
 import { getConnection, getPinnedConnection } from "../rpcs.js";
 import { getActiveKeypair } from "../wallets.js";
 import { log } from "../logger.js";
+import { parseShape, cellFor } from "./mix.js";
 
 export const PRO_PROGRAM_ID = "dPro1D5wiqnGMH8vMDG23jh35btTHoWdyqXjqkqxe8n";
 export const PRO_API = "https://dlmm-pro.datapi.meteora.ag";
@@ -99,12 +100,73 @@ export function planProFlip(slots, cur, spacing, side) {
  */
 export function reAddAmount({ side, gotX, gotY, keepX, keepY, planAmount, ySol, lamports }) {
   if (side === "token") return gotX - keepX;
-  let amount = minBig(gotY - keepY, planAmount);
+  // SOL side: everything that came out too. The estimate only guards against an unrelated
+  // deposit landing between the two reads (far above what the withdraw could return).
+  let amount = gotY - keepY;
+  const sane = planAmount * 2n + 100_000_000n;
+  if (amount > sane) amount = minBig(amount, planAmount);
   if (ySol) {
     const free = lamports - keepY - RENT_RESERVE;
     if (amount > free) amount = free;
   }
   return amount;
+}
+
+/**
+ * Parts of cut slots that stay where they are, split at the CURRENT price so only the active
+ * column [f, c) needs both tokens. The rest is one-sided: below price SOL only, above price token
+ * only, so its exact deposit never depends on where inside the active column the price lands.
+ * (One merged range from below price through the active column needed a token/SOL ratio that
+ * shifted with the price: real case 2Dn7AiST left 1.13 of 2.04 SOL in the wallet.)
+ */
+export function splitKeep(keep, f, c) {
+  const parts = new Map();
+  const put = (lower, upper, liquidity, active = false) => {
+    if (!(upper > lower) || liquidity <= 0n) return;
+    const k = `${lower}:${upper}`;
+    parts.set(k, { lower, upper, liquidity: (parts.get(k)?.liquidity ?? 0n) + liquidity, active });
+  };
+  for (const k of keep) {
+    put(k.lower, Math.min(k.upper, f), k.liquidity);
+    put(Math.max(k.lower, c), k.upper, k.liquidity);
+    if (k.lower <= f && k.upper >= c) put(f, c, k.liquidity, true);
+  }
+  return [...parts.values()].sort((a, b) => a.lower - b.lower);
+}
+
+/**
+ * Deposit caps for the kept parts. The active column gets what it needs (+0.2% slack, any
+ * shortfall there is only that column). One-sided parts share the whole budget of their asset
+ * (what the withdraw returned minus the active column), in proportion to what they held, so the
+ * asset that is not being flipped goes back in full, fees included.
+ * `need(part)` -> { x, y } for the part at its liquidity. Returns [{ lower, upper, maxX, maxY }].
+ */
+export function keepDeposits(parts, need, { budgetX, budgetY }) {
+  const out = [];
+  let leftX = budgetX, leftY = budgetY;
+  const active = parts.find((p) => p.active);
+  if (active) {
+    const n = need(active);
+    const maxX = n.x + n.x / 500n + 1n, maxY = n.y + n.y / 500n + 1n;
+    out.push({ lower: active.lower, upper: active.upper, maxX, maxY, active: true });
+    leftX -= maxX; leftY -= maxY;
+  }
+  const below = parts.filter((p) => !p.active && p.upper <= (active?.lower ?? Infinity) && need(p).y > 0n);
+  const above = parts.filter((p) => !p.active && !below.includes(p) && need(p).x > 0n);
+  const share = (list, key, left) => {
+    if (!list.length || left <= 0n) return;
+    const needs = list.map((p) => need(p)[key]);
+    const total = needs.reduce((a, b) => a + b, 0n);
+    let given = 0n;
+    list.forEach((p, i) => {
+      const amt = i === list.length - 1 ? left - given : (left * needs[i]) / total;
+      given += amt;
+      if (amt > 0n) out.push({ lower: p.lower, upper: p.upper, maxX: key === "x" ? amt : 0n, maxY: key === "y" ? amt : 0n });
+    });
+  };
+  share(below, "y", leftY);
+  share(above, "x", leftX);
+  return out;
 }
 
 export function takenFeeX(slots, takeIdx) {
@@ -368,7 +430,7 @@ const STRATEGY = { spot: "Spot", curve: "Curve", bid_ask: "BidAsk", wave: "Wave"
  * Same result shape as the classic engine's withdrawAndAdd.
  */
 export async function withdrawAndAddPro({ pool_address, position_address, side, strategy, owner }) {
-  if (!STRATEGY[strategy]) return { success: false, error: `Strategy tidak valid: ${strategy}` };
+  if (!isProStrategy(strategy)) return { success: false, error: `Strategy tidak valid: ${strategy}` };
   const conn = getPinnedConnection(); // one RPC for the whole operation
   let plan;
   try {
@@ -427,10 +489,13 @@ export async function withdrawAndAddPro({ pool_address, position_address, side, 
     // Lamport delta also carries tx fees and refunded slot rent; the plan amount caps it below.
     const gotY = after.y - before.y + (after.ySol ? 10_000n * BigInt(removeTxs.length) : 0n);
 
-    const keep = plan.keep.map((k) => {
-      const need = amountsOf(fresh, k.lower, k.upper, k.liquidity);
-      return { ...k, capX: need.x + need.x / 500n + 1n, capY: need.y + need.y / 500n + 1n };
-    });
+    // Kept parts go back with ALL of the asset that is not being flipped (see splitKeep).
+    const parts = splitKeep(plan.keep, f, f + sp);
+    const yFree = after.ySol ? minBig(gotY, after.lamports - RENT_RESERVE) : gotY;
+    const keep = keepDeposits(parts, (p) => amountsOf(fresh, p.lower, p.upper, p.liquidity), {
+      budgetX: side === "token" ? 0n : gotX,
+      budgetY: side === "sol" ? 0n : yFree,
+    }).map((k) => ({ ...k, capX: k.maxX, capY: k.maxY }));
     const keepX = keep.reduce((a, k) => a + k.capX, 0n);
     const keepY = keep.reduce((a, k) => a + k.capY, 0n);
     let amount = reAddAmount({ side, gotX, gotY, keepX, keepY, planAmount: plan.amountRaw, ySol: after.ySol, lamports: after.lamports });
@@ -608,6 +673,36 @@ function meteoraWave(p, min, max, sqrtAt, side) {
  * Spot = 1 range; Curve / Bid-Ask = up to 8 stacked ranges with equal liquidity; Wave = height
  * profile [8,8,7,7,6,6,5,5,4…] decomposed into weighted ranges.
  */
+/** Built-in Pro shapes plus custom mixes ("xs30b70"). */
+export function isProStrategy(k) {
+  return ["spot", "curve", "bid_ask", "wave"].includes(k) || !!parseShape(k);
+}
+
+/**
+ * Custom drawn shape (Meteora web editor), one side: box heights near price -> far edge. Every tick column of
+ * the range gets the height of the box covering it, then the SDK's Custom builder turns the
+ * column weights into position ranges (Horizontal layout = stacked layers, few slots), capped to
+ * the position's range limit. Columns with height 0 are left empty, like an empty box on web.
+ */
+export function shapeLayers({ heights, pool, lower, upper, side = "y", maxRanges = 20, sdk }) {
+  const sp = pool.tickSpacing;
+  const n = Math.round((upper - lower) / sp);
+  if (!(n >= 1)) throw new Error("Range terlalu sempit");
+  const weights = [];
+  for (let k = 0; k < n; k++) {
+    const tick = lower + k * sp;
+    const d = side === "x" ? k : n - 1 - k; // distance from the price, in columns
+    const w = heights[cellFor(d, n)];
+    if (w > 0) weights.push({ tickId: tick, weight: w });
+  }
+  if (!weights.length) throw new Error("Shape kosong");
+  const shape = sdk.buildLiquidityShape({
+    strategy: sdk.StrategyType.Custom, minTickId: lower, maxTickId: upper - sp, tickSpacing: sp,
+    currentTickId: pool.tickCurrentId, weights, layout: sdk.LiquidityLayout.Horizontal, maxRanges,
+  });
+  return shape.ranges.map((r) => ({ tickLowerId: r.tickLowerId, tickUpperId: r.tickUpperId, weight: r.weight }));
+}
+
 export function meteoraProLayers({ strategy, pool, lower, upper, sqrtAt, side = "y" }) {
   if (!(upper > lower)) throw new Error("Range terlalu sempit");
   switch (strategy) {
@@ -615,7 +710,12 @@ export function meteoraProLayers({ strategy, pool, lower, upper, sqrtAt, side = 
     case "curve": return meteoraCurve(pool, lower, upper);
     case "bid_ask": return meteoraBidAsk(pool, lower, upper, sqrtAt);
     case "wave": return meteoraWave(pool, lower, upper, sqrtAt, side);
-    default: throw new Error(`Strategy tidak valid: ${strategy}`);
+    default: {
+      const shape = parseShape(strategy);
+      // SOL deposits sit below price (side "y"), token deposits above (side "x"): each has its own drawing.
+      if (shape && _sdk) return shapeLayers({ heights: side === "x" ? shape.token : shape.sol, pool, lower, upper, side, sdk: _sdk });
+      throw new Error(`Strategy tidak valid: ${strategy}`);
+    }
   }
 }
 
@@ -645,7 +745,7 @@ export async function waitForProAccount(conn, pubkey, { tries = 3, timeoutMs = 2
 /** True when the add was rejected because the price moved into the range after the quote (ExceededSlippage 6019). */
 export function isPriceMoved(e) {
   const t = `${e?.message || ""} ${(e?.logs || e?.transactionLogs || []).join(" ")}`;
-  return /ExceededSlippage|0x1783/.test(t);
+  return /ExceededSlippage|0x1783|"Custom":6019\b/.test(t);
 }
 
 export const DEPLOY_ATTEMPTS = 3;
@@ -682,7 +782,7 @@ export async function retryOnPriceMove(once, { attempts = DEPLOY_ATTEMPTS, delay
  * Only when one transaction is too big does it fall back to open, then add.
  */
 export async function deployPositionPro({ pool_address, amount_sol, strategy, downside_pct, bins_below, pool_name, conn: given, side = "y", amount_raw, ticks }) {
-  if (!STRATEGY_TYPES[strategy]) return { success: false, error: `Strategy tidak valid: ${strategy}` };
+  if (!isProStrategy(strategy)) return { success: false, error: `Strategy tidak valid: ${strategy}` };
   // Reposition passes its own connection (slot floor of the close), the side ("x" = token
   // above price), the raw amount that came out and a tick range builder.
   const raw = amount_raw != null ? BigInt(amount_raw) : null;
@@ -750,7 +850,7 @@ export async function deployPositionPro({ pool_address, amount_sol, strategy, do
         } catch (e) {
           // Preflight rejection = nothing was sent. Anything else (confirm timeout, expired
           // blockhash) may have landed: never retry, tell bos to check Positions.
-          if (!isPreflightReject(e)) markUncertain(e, open.position);
+          if (!isPreflightReject(e) && !isLandedFailure(e)) markUncertain(e, open.position);
           throw e;
         }
         log("deploy_pro", `open+add ${open.position.toBase58()} ticks ${q.r.lower}..${q.r.upper} (${tickRanges.length} ranges) ${strategy} ${amount} SOL, 1 tx: ${sigs[0]}`);
@@ -793,7 +893,7 @@ async function openThenAdd({ conn, wallet, nft, open, addTx, q, pool_address, si
   try {
     sigs.push(await sendAndConfirmTransaction(conn, openTx, [wallet, nft], { commitment: "confirmed" }));
   } catch (e) {
-    if (!isPreflightReject(e)) markUncertain(e, open.position);
+    if (!isPreflightReject(e) && !isLandedFailure(e)) markUncertain(e, open.position);
     throw e;
   }
   const openSig = sigs.at(-1);
@@ -839,6 +939,16 @@ async function openThenAdd({ conn, wallet, nft, open, addTx, q, pool_address, si
 /** True when the RPC rejected the tx in preflight simulation, i.e. it never reached the chain. */
 export function isPreflightReject(e) {
   return /Simulation failed|simulation failed/.test(e?.message || "");
+}
+
+/**
+ * The tx landed and the chain rejected it ("Transaction X resulted in an error. Status:
+ * {InstructionError}"). A Solana tx is all-or-nothing, so nothing of it stayed on-chain except
+ * the fee: it is as safe to re-quote as a preflight reject, never "maybe opened".
+ */
+export function isLandedFailure(e) {
+  const t = e?.message || "";
+  return /resulted in an error/.test(t) && /InstructionError/.test(t);
 }
 
 /** The tx may have landed: flag it so it is never retried and bos is told to check Positions. */
@@ -1172,7 +1282,7 @@ export async function repositionPro({ position_address, pool_address, strategy, 
   const side = col > upper ? "y" : col + sp < lower ? "x" : null;
   if (!side) return { success: false, error: "Posisi masih in range, tidak perlu reposition." };
   const columns = Number(columnsOverride) > 0 ? Math.round(Number(columnsOverride)) : (upper - lower) / sp;
-  const strat = STRATEGY_TYPES[strategy] ? strategy : "spot";
+  const strat = isProStrategy(strategy) ? strategy : "spot";
   const quoteSol = st.pool.tokenYMint.toBase58() === SOL_MINT;
   const plan = { kind: "pro", side, columns, strategy: strat, old_range: [lower, upper], quote_sol: quoteSol };
   if (process.env.DRY_RUN === "true") return { success: true, dry_run: true, plan };

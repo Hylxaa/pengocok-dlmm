@@ -110,6 +110,42 @@ test("Pro token flip re-adds every withdrawn token, not the pre-flip estimate (r
   const amount = reAddAmount(real);
   assert.equal(amount, 617413378875n);
   assert.equal(real.gotX - real.keepX - amount, 0n, "nothing left in the wallet");
-  // SOL side still capped by the estimate and by free lamports.
-  assert.equal(reAddAmount({ side: "sol", gotX: 0n, gotY: 5_000_000_000n, keepX: 0n, keepY: 0n, planAmount: 4_000_000_000n, ySol: true, lamports: 20_000_000_000n }), 4_000_000_000n);
+  // SOL side: everything that came out (within a sane bound), and never the rent reserve.
+  assert.equal(reAddAmount({ side: "sol", gotX: 0n, gotY: 5_000_000_000n, keepX: 0n, keepY: 0n, planAmount: 4_000_000_000n, ySol: true, lamports: 20_000_000_000n }), 5_000_000_000n);
+});
+
+test("kept part of a cut slot is split at the price: one-sided parts + the active column alone", async () => {
+  const { splitKeep } = await import("../engine/dlmmPro.js");
+  // Real 2Dn7AiST: kept [-55040, -51200) after a token flip with price in column [-51456, -51200).
+  const parts = splitKeep([{ lower: -55040, upper: -51200, liquidity: 500n }], -51456, -51200);
+  assert.deepEqual(parts.map((p) => [p.lower, p.upper, !!p.active]), [[-55040, -51456, false], [-51456, -51200, true]]);
+  // SOL flip mirror: kept [f, upper) -> active column + token-only part above.
+  const sol = splitKeep([{ lower: 150, upper: 300, liquidity: 9n }], 150, 160);
+  assert.deepEqual(sol.map((p) => [p.lower, p.upper, !!p.active]), [[150, 160, true], [160, 300, false]]);
+});
+
+test("kept parts get ALL of the asset that is not flipped (real 2Dn7AiST: 1.13 SOL stayed in the wallet)", async () => {
+  const { keepDeposits } = await import("../engine/dlmmPro.js");
+  const below = { lower: -55040, upper: -51456, liquidity: 1n }, active = { lower: -51456, upper: -51200, liquidity: 1n, active: true };
+  const need = (p) => (p.active ? { x: 1_900_000_000n, y: 300_000_000n } : { x: 0n, y: 1_700_000_000n });
+  const gotY = 2_039_544_127n; // SOL the withdraw returned
+  const out = keepDeposits([below, active], need, { budgetX: 0n, budgetY: gotY });
+  const totalY = out.reduce((t, k) => t + k.maxY, 0n);
+  assert.equal(totalY, gotY, "every lamport that came out goes back in");
+  const b = out.find((k) => !k.active);
+  assert.equal(b.maxX, 0n, "below-price part is SOL only");
+  const a = out.find((k) => k.active);
+  assert.ok(a.maxY < 302_000_000n && a.maxY >= 300_000_000n, "active column takes only what it needs");
+  // Several one-sided parts share the budget by what they held.
+  const two = keepDeposits([{ lower: 0, upper: 10, liquidity: 1n }, { lower: 10, upper: 20, liquidity: 1n }],
+    (p) => ({ x: 0n, y: p.lower === 0 ? 100n : 300n }), { budgetX: 0n, budgetY: 1000n });
+  assert.deepEqual(two.map((k) => k.maxY), [250n, 750n]);
+});
+
+test("SOL side re-adds everything that came out, estimate only blocks absurd jumps", async () => {
+  const { reAddAmount } = await import("../engine/dlmmPro.js");
+  const base = { side: "sol", gotX: 0n, keepX: 0n, keepY: 0n, ySol: true, lamports: 50_000_000_000n };
+  assert.equal(reAddAmount({ ...base, gotY: 4_200_000_000n, planAmount: 4_000_000_000n }), 4_200_000_000n, "fees + rounding above the estimate still go in");
+  assert.equal(reAddAmount({ ...base, gotY: 40_000_000_000n, planAmount: 4_000_000_000n }), 4_000_000_000n, "an unrelated deposit is not swept in");
+  assert.equal(reAddAmount({ ...base, gotY: 4_200_000_000n, planAmount: 4_000_000_000n, lamports: 4_100_000_000n }), 4_085_000_000n, "keeps rent free");
 });

@@ -1,3 +1,4 @@
+import { customLabel } from "./custom-strat.js";
 export function shortAddr(a) {
   if (!a || a.length < 9) return String(a || "");
   return `${a.slice(0, 4)}..${a.slice(-4)}`;
@@ -20,4 +21,4 @@ export const solscanTx = (sig) => `https://solscan.io/tx/${sig}`;
 export const solscanAccount = (addr) => `https://solscan.io/account/${addr}`;
 
 const STRATEGY_LABELS = { spot: "Spot", bid_ask: "Bid-Ask", curve: "Curve", wave: "Wave" };
-export const strategyLabel = (s) => STRATEGY_LABELS[s] || s;
+export const strategyLabel = (s) => STRATEGY_LABELS[s] || customLabel(s) || s;

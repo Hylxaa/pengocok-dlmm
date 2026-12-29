@@ -9,6 +9,7 @@ import { PublicKey } from "@solana/web3.js";
 import { loadPositions, removePosition, addPosition, addHistory, loadSettings, saveSettings } from "../store.js";
 import { getSession, resetSession } from "./session.js";
 import { fmtUsd, shortAddr, solscanTx, solscanAccount, strategyLabel } from "./format.js";
+import { strategyChoices, resolveStrategy, chunk } from "./custom-strat.js";
 import { log } from "../logger.js";
 import { removeAutoCfg } from "../auto-flip.js";
 import { forgetWatched } from "./close-watch.js";
@@ -633,13 +634,12 @@ async function confirmReposition(msg, a, { keepDraft = false } = {}) {
   return editHtmlWithButtons(repoText(r.p, r.d, r.sum), msg.messageId, repoButtons(a, r.d));
 }
 
-const REPO_STRATS = [["spot", "Spot"], ["curve", "Curve"], ["bid_ask", "Bid-Ask"]];
 
 async function repoSettings(msg, a) {
   const r = await loadRepo(a, { fresh: false });
   if (!r?.sum) return confirmReposition(msg, a);
   const { p, d, sum } = r;
-  const strats = isPro(p) ? [...REPO_STRATS, ["wave", "Wave"]] : REPO_STRATS;
+  const strats = strategyChoices(isPro(p) ? "pro" : "dlmm");
   const old = oldWidth(p), step = unitBps(p);
   const widths = [{ key: "o", n: old, label: `Sama (${old})` }];
   for (const [i, rp] of (loadSettings().rangePresets || []).entries()) {
@@ -652,7 +652,7 @@ async function repoSettings(msg, a) {
     `Strategi: <b>${d.strategy ? esc(strategyLabel(d.strategy)) : "-"}</b> · Range: <b>${d.width} ${unit}</b> (${pct1(widthPct(d.width, step, sum.side))})`,
     "Range % = lebar dari harga sekarang ke ujung range.",
   ].join("\n"), msg.messageId, [
-    strats.map(([k, l]) => ({ text: d.strategy === k ? `✅ ${l}` : l, callback_data: `pos:rps:${a}:${k}` })),
+    ...chunk(strats.map((c) => ({ text: d.strategy === c.key ? `✅ ${c.label}` : c.label, callback_data: `pos:rps:${a}:${c.code}` }))),
     widths.map((w) => ({ text: d.width === w.n ? `✅ ${w.label}` : w.label, callback_data: `pos:rpw:${a}:${w.key}` })),
     [{ text: "⬅️ Kembali", callback_data: `pos:rpb:${a}` }],
   ]);
@@ -662,7 +662,9 @@ async function repoSettings(msg, a) {
 async function repoPickStrategy(msg, arg) {
   const [a, k] = String(arg).split(":");
   const d = repoDraft.get(a) || {};
-  if (["spot", "curve", "bid_ask", "wave"].includes(k)) repoDraft.set(a, { ...d, strategy: k, width: d.width });
+  const key = resolveStrategy(k);
+  const p = key ? await findPosition(a).catch(() => null) : null;
+  if (key && strategyChoices(p && isPro(p) ? "pro" : "dlmm").some((c) => c.key === key)) repoDraft.set(a, { ...d, strategy: key, width: d.width });
   return repoSettings(msg, a);
 }
 

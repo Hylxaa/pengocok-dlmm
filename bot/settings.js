@@ -1,8 +1,10 @@
-import { sendMessage, sendMessageWithButtons, editMessageWithButtons, sendPhoto, downloadTelegramFile, deleteMessage } from "../telegram.js";
+import { sendMessage, sendMessageWithButtons, editMessageWithButtons, sendPhoto, downloadTelegramFile, deleteMessage, editHtmlWithButtons, sendHtmlWithButtons } from "../telegram.js";
 import { loadSettings, saveSettings } from "../store.js";
 import { getSession } from "./session.js";
 import { MAX_PRESETS, parseAmountPresets, parseRangePresets, rangePresetLabel } from "./presets.js";
 import { customBackgroundPath, saveCustomBackground, resetCustomBackground, renderPnlCard } from "./pnl-card.js";
+import { listCustom, addCustom, removeCustom, parseHeights, validName, MAX_CUSTOM, MAX_NAME } from "./custom-strat.js";
+import { CELLS, MAX_H, PRESETS, parseShape, shapeText, shapeChart, storeIndex, toggleBox } from "../engine/mix.js";
 
 const MENU_ROW = [{ text: "⬅️ Menu", callback_data: "menu" }];
 
@@ -14,6 +16,7 @@ function settingsText() {
     `Range presets: ${s.rangePresets.map(rangePresetLabel).join(", ")}`,
     `Card background: Win ${customBackgroundPath("win") ? "custom" : "default"} · Lose ${customBackgroundPath("lose") ? "custom" : "default"}`,
     `Auto PnL card saat exit: ${s.autoPnlCard !== false ? "ON" : "OFF"}`,
+    `Custom strategy (Pro): ${listCustom().length ? listCustom().map((c) => c.name).join(", ") : "-"}`,
   ].join("\n");
 }
 
@@ -21,6 +24,7 @@ const settingsButtons = () => [
   [{ text: "✏️ Amount presets", callback_data: "set:amt" },
    { text: "✏️ Range presets", callback_data: "set:rng" }],
   [{ text: "🖼️ Card background", callback_data: "set:bg" }],
+  [{ text: "🎛️ Custom strategy", callback_data: "set:cs" }],
   [{ text: `🧾 Auto PnL card · ${loadSettings().autoPnlCard !== false ? "ON ✅" : "OFF ⛔"}`, callback_data: "set:apc" }],
   MENU_ROW,
 ];
@@ -155,6 +159,186 @@ export function editRanges(msg) {
     (v) => `Range presets disimpan: ${v.map(rangePresetLabel).join(", ")}`);
 }
 
+// ─── Custom strategy (DLMM Pro): drawn shape, like the Meteora web Shape editor ─────────────
+// Two sides drawn separately: SOL (below price, left) and token (above price, right), 16 columns
+// each, 8 boxes high. Tap a box: a filled box goes away (with the ones above it), an empty box
+// fills the column up to it. Telegram allows 100 buttons, so one side shows 8 columns at a time.
+
+let draft = null; // { name, shape: { sol, token }, side: "sol" | "token", page: 0 | 1 }
+const HALF = CELLS / 2;
+const FILL = { sol: "🟦", token: "🟪" };
+const EMPTY = "▫️";
+
+function csListView() {
+  const list = listCustom();
+  const lines = [
+    "<b>🎛️ Custom strategy</b> · DLMM Pro",
+    "Gambar bentuk likuiditas per kotak kayak editor Shape di Meteora web. Sisi SOL dan token diatur terpisah. Muncul di pilihan strategi deploy, reposition dan Withdraw &amp; Add pool Pro.",
+    "",
+    ...(list.length ? list.map((c, i) => `${i + 1}. <b>${esc(c.name)}</b>\n<code>${shapeText(parseShape(c.key))}</code>`) : ["Belum ada."]),
+  ];
+  const rows = list.map((c) => [{ text: `Edit ${c.name}`, callback_data: `set:csed:${c.id}` }, { text: "Hapus", callback_data: `set:csdel:${c.id}` }]);
+  if (list.length < MAX_CUSTOM) rows.unshift([{ text: "+ Bikin baru", callback_data: "set:csnew" }]);
+  rows.push([{ text: "⬅️ Settings", callback_data: "set" }]);
+  return { text: lines.join("\n"), rows };
+}
+
+/**
+ * Screen columns shown on the current page (8 of the 16, left to right). Columns are counted from
+ * the price outward like bins: page 0 = kolom 1-8 (next to the price), page 1 = kolom 9-16. SOL
+ * grows to the left of the price, token to the right.
+ */
+const pageCols = (d) => {
+  const near = d.side === "sol" ? HALF : 0;
+  const start = d.page === 0 ? near : HALF - near;
+  return Array.from({ length: HALF }, (_, i) => start + i);
+};
+
+export function csEditView(d = draft) {
+  const h = d.shape[d.side];
+  const sol = d.side === "sol";
+  const where = d.page === 0 ? "kolom 1-8 (dekat harga)" : "kolom 9-16 (jauh dari harga)";
+  const lines = [
+    `<b>🎛️ ${esc(d.name)}</b>`,
+    `<pre>${shapeChart(d.shape)}\n${"SOL".padEnd(CELLS)}^${"token".padStart(CELLS)}</pre>`,
+    `Edit <b>${sol ? "🟦 SOL" : "🟪 Token"}</b> · ${where}`,
+    `Kolom 1 = paling dekat harga, ${sol ? "SOL melebar ke kiri" : "token melebar ke kanan"}. Satu sisi 16 kolom, tampil 8 per layar.`,
+    "Sentuh kotak buat hapus / munculin. Kotak isi = hilang (sama kotak di atasnya), kotak kosong = kolomnya diisi sampai situ.",
+  ];
+  const rows = [];
+  for (let r = MAX_H; r >= 1; r--) {
+    rows.push(pageCols(d).map((c) => {
+      const v = h[storeIndex(d.side, c)];
+      return { text: v >= r ? FILL[d.side] : EMPTY, callback_data: `set:csb:${r}:${c}` };
+    }));
+  }
+  // Paging right under the grid: the web grid has 16 columns per side, Telegram shows 8 at a time.
+  // Same direction as the bins: SOL counts right to left from the price, token left to right.
+  const near = { text: d.page === 0 ? "✅ Kolom 1-8" : (sol ? "Kolom 1-8 ▶" : "◀ Kolom 1-8"), callback_data: "set:csg:0" };
+  const far = { text: d.page === 1 ? "✅ Kolom 9-16" : (sol ? "◀ Kolom 9-16" : "Kolom 9-16 ▶"), callback_data: "set:csg:1" };
+  rows.push(sol ? [far, near] : [near, far]);
+  rows.push([
+    { text: sol ? "✅ 🟦 SOL" : "🟦 SOL", callback_data: "set:css:sol" },
+    { text: sol ? "🟪 Token" : "✅ 🟪 Token", callback_data: "set:css:token" },
+  ]);
+  rows.push([{ text: "Spot", callback_data: "set:cspre:spot" }, { text: "Curve", callback_data: "set:cspre:curve" }, { text: "Bid-Ask", callback_data: "set:cspre:bid_ask" }]);
+  rows.push([{ text: "✏️ Ketik angka", callback_data: "set:cstype" }, { text: "✏️ Nama", callback_data: "set:csname" }]);
+  rows.push([{ text: "💾 Simpan", callback_data: "set:cssave" }, { text: "❌ Batal", callback_data: "set:cs" }]);
+  return { text: lines.join("\n"), rows };
+}
+
+const esc = (t) => String(t ?? "").replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
+
+function showCs(msg) {
+  draft = null;
+  const v = csListView();
+  return msg?.messageId ? editHtmlWithButtons(v.text, msg.messageId, v.rows) : sendHtmlWithButtons(v.text, v.rows);
+}
+
+function showCsEdit(msg) {
+  if (!draft) return showCs(msg);
+  const v = csEditView();
+  return msg?.messageId ? editHtmlWithButtons(v.text, msg.messageId, v.rows) : sendHtmlWithButtons(v.text, v.rows);
+}
+
+function askLine(prompt, onValue) {
+  return sendMessage(prompt).then((p) => {
+    const promptId = p?.result?.message_id;
+    const handler = async (text, incoming) => {
+      await deleteMessage(incoming?.message_id).catch(() => null);
+      const err = await onValue(text);
+      if (err) {
+        getSession().awaitingText = handler;
+        return sendMessage(`❌ ${err} Ketik lagi.`);
+      }
+      await deleteMessage(promptId).catch(() => null);
+      return null;
+    };
+    getSession().awaitingText = handler;
+    return p;
+  });
+}
+
+function csNew(msg) {
+  return askLine(`Nama custom strategy (maks ${MAX_NAME} huruf), mis: sea`, async (text) => {
+    const name = validName(text);
+    if (!name) return `Nama 1-${MAX_NAME} huruf.`;
+    draft = { name, shape: { sol: [...PRESETS.spot], token: [...PRESETS.spot] }, side: "sol", page: 0 };
+    if (msg?.messageId) await deleteMessage(msg.messageId).catch(() => null);
+    await showCsEdit();
+    return null;
+  });
+}
+
+function csEdit(msg, id) {
+  const c = listCustom().find((x) => x.id === id);
+  if (!c) return showCs(msg);
+  draft = { name: c.name, shape: parseShape(c.key), side: "sol", page: 0 };
+  return showCsEdit(msg);
+}
+
+const withDraft = (fn) => (msg, arg) => (draft ? fn(msg, arg) : showCs(msg));
+
+/** "set:csb" arg = "<row 1..8>:<screen column 0..15>". */
+const csBox = withDraft((msg, arg) => {
+  const [r, c] = String(arg).split(":").map(Number);
+  if (!(r >= 1 && r <= MAX_H && c >= 0 && c < CELLS)) return showCsEdit(msg);
+  const h = draft.shape[draft.side];
+  const i = storeIndex(draft.side, c);
+  h[i] = toggleBox(h[i], r);
+  return showCsEdit(msg);
+});
+const csSide = withDraft((msg, side) => {
+  if (side === "sol" || side === "token") draft.side = side;
+  return showCsEdit(msg);
+});
+const csPage = withDraft((msg, n) => {
+  draft.page = Number(n) === 1 ? 1 : 0;
+  return showCsEdit(msg);
+});
+const csPreset = withDraft((msg, key) => {
+  if (PRESETS[key]) draft.shape[draft.side] = [...PRESETS[key]];
+  return showCsEdit(msg);
+});
+
+const csType = withDraft((msg) => askLine(
+  `Ketik ${CELLS} angka 0-${MAX_H} buat sisi ${draft.side === "sol" ? "SOL" : "token"}, urut kiri ke kanan kayak di gambar. Contoh: 8 8 8 8 8 7 6 5 4 3 3 3 4 5 6 7`,
+  async (text) => {
+    const typed = parseHeights(text);
+    if (!typed) return `Harus ${CELLS} angka 0-${MAX_H}, minimal satu > 0.`;
+    const h = Array(CELLS);
+    typed.forEach((v, c) => { h[storeIndex(draft.side, c)] = v; });
+    draft.shape[draft.side] = h;
+    if (msg?.messageId) await deleteMessage(msg.messageId).catch(() => null);
+    await showCsEdit();
+    return null;
+  },
+));
+
+const csName = withDraft((msg) => askLine(`Nama baru (maks ${MAX_NAME} huruf)`, async (text) => {
+  const name = validName(text);
+  if (!name) return `Nama 1-${MAX_NAME} huruf.`;
+  draft.name = name;
+  if (msg?.messageId) await deleteMessage(msg.messageId).catch(() => null);
+  await showCsEdit();
+  return null;
+}));
+
+async function csSave(msg) {
+  if (!draft) return showCs(msg);
+  const r = addCustom(draft.name, draft.shape);
+  if (!r.ok) return { toast: r.error };
+  draft = null;
+  const v = csListView();
+  await editHtmlWithButtons(`✅ <b>${esc(r.custom.name)}</b> disimpan.\n\n${v.text}`, msg.messageId, v.rows);
+  return { toast: "Disimpan" };
+}
+
+function csDelete(msg, id) {
+  removeCustom(id);
+  return showCs(msg);
+}
+
 export function registerSettingsFlow({ commandHandlers, callbackHandlers }) {
   commandHandlers["/settings"] = () => showSettings();
   callbackHandlers.push(
@@ -166,5 +350,16 @@ export function registerSettingsFlow({ commandHandlers, callbackHandlers }) {
     { prefix: "set:bgpv", fn: previewBackground },
     { prefix: "set:bgrs", fn: resetBackground },
     { prefix: "set:apc", fn: toggleAutoCard },
+    { prefix: "set:cs", fn: showCs },
+    { prefix: "set:csnew", fn: csNew },
+    { prefix: "set:csed", fn: csEdit },
+    { prefix: "set:csb", fn: csBox },
+    { prefix: "set:css", fn: csSide },
+    { prefix: "set:csg", fn: csPage },
+    { prefix: "set:cspre", fn: csPreset },
+    { prefix: "set:cstype", fn: csType },
+    { prefix: "set:csname", fn: csName },
+    { prefix: "set:cssave", fn: csSave, answersCallback: true },
+    { prefix: "set:csdel", fn: csDelete },
   );
 }
