@@ -18,9 +18,10 @@ describe('short tx links (EVM result messages)', () => {
       { provider: 'relay', originTxs: [{ chainId: 8453, hash: '0x1', link: 'https://basescan.org/tx/0x1' }], destTxHashes: ['0x2'] } as never,
       { fromChain: 8453, toChain: 56, amountInFormatted: '1', amountOutFormatted: '0.99', from: { symbol: 'ETH' }, to: { symbol: 'B<NB' } } as never,
     );
-    assert.match(out, /Tx: <a href="https:\/\/basescan\.org\/tx\/0x1">tx<\/a>/);
-    assert.match(out, /Dest: <a href="https:\/\/bscscan\.com\/tx\/0x2">tx<\/a>/);
-    assert.match(out, /B&lt;NB/);
+    assert.match(out, /^✅ <b>Bridge success<\/b> · 1 ETH → ~0\.99 B&lt;NB\n/);
+    // one Tx line, one link per leg
+    assert.match(out, /\nTx: <a href="https:\/\/basescan\.org\/tx\/0x1">bridge<\/a> · <a href="https:\/\/bscscan\.com\/tx\/0x2">dest<\/a>$/);
+    assert.equal(out.match(/<a /g)!.length, 2);
     assert(!/^https?:/m.test(out));
   });
   it('close card caption: ladder head, Diterima / Nilai, tx link instead of "Bukti", no "Cara"', () => {

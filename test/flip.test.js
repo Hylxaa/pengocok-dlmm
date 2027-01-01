@@ -49,13 +49,13 @@ test("strategy and confirm screens match the reference; Back returns to the posi
   const plan = { side: "token", lower: -470, upper: -401, activeBin: -394, price: "0.000019832557844345004", binIds: [-393] };
   const c = menu.confirmView(plan, "bid_ask", A, new Date("2026-12-24T18:17:31Z"));
   assert.deepEqual(c.text.split("\n"), [
-    "<b>Withdraw &amp; Add · token-only 100%</b>",
-    "Strategy: Bid-Ask",
-    "Unchanged range: [-470 … -401]",
-    "Bin aktif: -394",
-    "Pool price: 0.000019832557844345004",
-    "Bin SOL/campuran dilewati. Assets are not sold. The position is not closed.",
-    "🕒 <i>diperbarui 01:17:31 WIB</i>",
+    "🔁 <b>Withdraw &amp; Add</b> · token-only 100%",
+    "────────────",
+    "Strategy  <b>Bid-Ask</b>",
+    "Range     <b>-470 → -401</b> (active -394)",
+    "Price     <b>0.000019832557844345004</b>",
+    "<i>No sell · posisi tetap open</i>",
+    "🕐 <i>01:17:31 WIB</i>",
   ]);
   assert.deepEqual(c.rows.map((r) => r.map((b) => b.text)), [["Confirm"], ["Refresh price", "Cancel"]]);
   const none = menu.confirmView({ ...plan, binIds: [] }, "bid_ask", A);

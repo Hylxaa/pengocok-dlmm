@@ -23,7 +23,7 @@ import {
   type RelayQuote,
 } from './relay.js';
 import { formatUnits } from './tokens.js';
-import { escHtml, txA } from '../bot/txLinks.js';
+import { txStepsHtml, escHtml, txA } from '../bot/txLinks.js';
 
 export type QuoteProvider = 'relay' | 'across';
 
@@ -429,23 +429,21 @@ export function formatAggregatedResult(
 ): string {
   const same = p.fromChain === p.toChain;
   const lines = [
+    `✅ <b>${same ? 'Swap' : 'Bridge'} success</b> · ${p.amountInFormatted} ${escHtml(p.from.symbol)} → ~${p.amountOutFormatted} ${escHtml(p.to.symbol)}`,
+    '────────────',
     same
-      ? `✅ Swapped ${p.amountInFormatted} ${escHtml(p.from.symbol)} → ~${p.amountOutFormatted} ${escHtml(p.to.symbol)}`
-      : `✅ Bridged ${p.amountInFormatted} ${escHtml(p.from.symbol)} → ~${p.amountOutFormatted} ${escHtml(p.to.symbol)}`,
-    same
-      ? `${CHAINS[p.fromChain].name} · via ${providerLabel(r.provider)}`
-      : `${CHAINS[p.fromChain].name} → ${CHAINS[p.toChain].name} · via ${providerLabel(r.provider)}`,
+      ? `Route     <b>${CHAINS[p.fromChain].name} · ${providerLabel(r.provider)}</b>`
+      : `Route     <b>${CHAINS[p.fromChain].name} → ${CHAINS[p.toChain].name} · ${providerLabel(r.provider)}</b>`,
   ];
-  // Short links (HTML): "Tx: tx 1 · tx 2" for origin, "Dest: tx" for the destination chain.
-  const origin = r.originTxs.map((tx, i, all) => txA(tx.link, all.length > 1 ? `tx ${i + 1}` : 'tx'));
-  if (origin.length) lines.push(`Tx: ${origin.join(' · ')}`);
-  const dest = r.destTxHashes.map((h, i, all) =>
-    h.startsWith('0x') && isSupportedChainId(p.toChain)
-      ? txA(txUrl(p.toChain, h), all.length > 1 ? `tx ${i + 1}` : 'tx')
-      : escHtml(h.slice(0, 18)),
-  );
-  if (dest.length) lines.push(`Dest: ${dest.join(' · ')}`);
-  if (r.requestId) lines.push(`Request: ${r.requestId.slice(0, 18)}…`);
-  if (r.depositTxHash) lines.push(`Deposit: ${r.depositTxHash.slice(0, 14)}…`);
+  // One Tx line, one short link per leg: the origin (its last tx) and, for bridges, the fill.
+  const origin = r.originTxs.map((tx) => tx.link).filter(Boolean).at(-1);
+  const destHash = r.destTxHashes.filter((h) => h.startsWith('0x')).at(-1);
+  const dest = destHash && isSupportedChainId(p.toChain) ? txUrl(p.toChain, destHash) : null;
+  const steps: Array<[string, string | null | undefined]> = same
+    ? [['swap', origin], ['fill', dest]]
+    : [['bridge', origin], ['dest', dest]];
+  const tx = txStepsHtml(steps);
+  if (tx) lines.push(tx);
+  else if (r.requestId) lines.push(`Request: ${escHtml(r.requestId.slice(0, 18))}…`);
   return lines.join('\n');
 }

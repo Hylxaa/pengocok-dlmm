@@ -292,3 +292,15 @@ test("claim prompt is short: unclaimed in both units, one line per button", () =
   assert.doesNotMatch(t, /gak disentuh|gak di-swap|langsung/);
 });
 
+test("exit prompt is short and pro: value, PnL, one line on what happens", () => {
+  const p = { ...P, total_value_true_usd: 474.32, pnl_true_usd: -0.12, pnl_pct: -0.02 };
+  const t = pos.exitPrompt(p, true);
+  const lines = t.split("\n");
+  assert.equal(lines[0].replace(/ · .*/, ""), "🚪 <b>Exit &amp; Sell</b>");
+  assert.match(t, /Value     <b>\$474\.32<\/b>/);
+  assert.match(t, /PnL       <b>-\$0\.12 \(-0\.02%\)<\/b>/);
+  assert.equal(lines.at(-1), "Withdraw 100% + claim + close, swap token → SOL");
+  assert.doesNotMatch(t, /gak disentuh|lalu jual|Remove liquidity/);
+  assert.equal(pos.exitPrompt(p, false).split("\n").at(-1), "Withdraw 100% + claim + close, token tetap di wallet");
+});
+

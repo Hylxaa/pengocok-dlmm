@@ -72,17 +72,15 @@ export function confirmView(plan, strategy, addr, now = new Date()) {
   const pro = plan.kind === "pro";
   const s = SIDE_CODE[plan.side];
   const lines = [
-    `<b>Withdraw &amp; Add · ${isToken ? "token" : "sol"}-only 100%</b>`,
-    `Strategy: ${STRAT_LABEL[strategy]}`,
-    `Unchanged range: [${plan.lower} … ${plan.upper}]`,
-    pro ? `Tick aktif: ${plan.activeTick}` : `Bin aktif: ${plan.activeBin}`,
-    `Pool price: ${plan.price}`,
-    pro
-      ? `Range ${isToken ? "SOL" : "token"} dilewati, range campuran dipotong di harga sekarang. Assets are not sold. The position is not closed.`
-      : `Bin ${isToken ? "SOL" : "token"}/campuran dilewati. Assets are not sold. The position is not closed.`,
+    `🔁 <b>Withdraw &amp; Add</b> · ${isToken ? "token" : "SOL"}-only 100%`,
+    "────────────",
+    `Strategy  <b>${STRAT_LABEL[strategy]}</b>`,
+    `Range     <b>${plan.lower} → ${plan.upper}</b> (${pro ? `tick ${plan.activeTick}` : `active ${plan.activeBin}`})`,
+    `Price     <b>${plan.price}</b>`,
+    `<i>No sell · posisi tetap open</i>`,
   ];
   if (!plan.binIds.length) lines.push(`⚠️ Tidak ada ${unitOf(plan.kind)} ${isToken ? "token" : "SOL"}-only untuk diproses sekarang.`);
-  lines.push(`🕒 <i>diperbarui ${updatedAt(now)}</i>`);
+  lines.push(`🕐 <i>${updatedAt(now)}</i>`);
   const rows = [];
   if (plan.binIds.length) rows.push([{ text: "Confirm", callback_data: `flip:g:${s}:${STRAT_CODE[strategy]}:${addr}` }]);
   rows.push([

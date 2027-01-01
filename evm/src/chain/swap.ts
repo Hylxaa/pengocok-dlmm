@@ -1794,7 +1794,7 @@ export async function ensureStableFromEth(params: {
         DEFAULT_STABLE_SWAP_SLIPPAGE_BPS,
       );
     lines.push(
-      `swapped ${formatUnits(useAmt, 18)} ${CHAINS[chainId].wrappedSymbol} → ${stableMeta.symbol}: ${r.txLink}`,
+      `swapped ${formatUnits(useAmt, 18)} ${CHAINS[chainId].wrappedSymbol} → ${stableMeta.symbol}`,
     );
 
     const balAfter = await client.readContract({

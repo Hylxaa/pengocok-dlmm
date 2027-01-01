@@ -1859,13 +1859,12 @@ export function createBot(): Bot {
       s.step = 'idle';
       const link = txUrl(result.chainId, result.hash);
       await ctx.reply(
-        `✅ Transfer complete\n\n` +
-          `${formatUnits(result.amount, result.decimals)} ${result.symbol}\n` +
-          `${from.label} → ${to.label}\n` +
-          `${CHAINS[result.chainId].name}\n` +
-          `[tx](${link})`,
+        `✅ <b>Transfer success</b> · ${formatUnits(result.amount, result.decimals)} ${escHtml(result.symbol)}\n` +
+          `────────────\n` +
+          `Route     <b>${escHtml(from.label)} → ${escHtml(to.label)}</b> · ${CHAINS[result.chainId].name}\n` +
+          `${txLineHtml([link])}`,
         {
-          parse_mode: 'Markdown',
+          parse_mode: 'HTML',
           link_preview_options: { is_disabled: true },
           reply_markup: new InlineKeyboard().text('← Wallet menu', 'wal:menu'),
         },
@@ -3074,9 +3073,9 @@ export function createBot(): Bot {
         resetFlow(ctx.from!.id);
         getSession(ctx.from!.id).chainId = s.chainId;
 
+        // The wrap is a prep step of this deploy: mention it, the deploy tx is the one link shown.
         const wrapLine = result.wrap
-          ? `Wrapped ${formatUnits(result.wrap.amount, 18)} native → ${depMeta.symbol}\n` +
-            `wrap: ${txA(txUrl(s.chainId, result.wrap.hash))}\n`
+          ? `Wrapped ${formatUnits(result.wrap.amount, 18)} native → ${depMeta.symbol}\n`
           : '';
 
         const meta0 = await getTokenMeta(s.chainId, result.token0);
@@ -3254,7 +3253,8 @@ export function createBot(): Bot {
 
     await ctx.answerCallbackQuery();
 
-    let detail = `${venue} #${tokenId}`;
+    let head = `#${tokenId}`;
+    let valueLine = '';
     try {
       const positions = await listPositionsFast(s.chainId);
       const p = positions.find(
@@ -3264,30 +3264,33 @@ export function createBot(): Bot {
           (protocol === 'v4' || (x.dex ?? 'uniswap') === dex),
       );
       if (p) {
-        detail =
-          `${p.symbol0}/${p.symbol1} ${venue} #${tokenId}\n` +
-          `📊 ${formatUsd(p.valueUsd)} · ${p.inRange ? '🟢 In-range' : '🔴 Out of range'}`;
+        head = `${escHtml(p.symbol0)}/${escHtml(p.symbol1)} #${tokenId}`;
+        valueLine = `Value     <b>${formatUsd(p.valueUsd)}</b> · ${p.inRange ? 'in range' : 'out of range'}\n`;
       }
     } catch {
       /* preview optional */
     }
 
-    const autoNote =
+    const after =
       prefs.closeSwapTarget === 'off'
-        ? `⚙️ Auto-swap after close: off`
+        ? 'close only'
         : prefs.closeSwapTarget === 'eth'
-          ? `⚡ Auto-swap after close: meme+stable → ${CHAINS[s.chainId].nativeSymbol}`
-          : `⚡ Auto-swap after close: meme → stable`;
+          ? `zap → ${CHAINS[s.chainId].nativeSymbol}`
+          : 'zap → stable';
 
     const kb = new InlineKeyboard()
       .text('✅ Confirm close', `closego:${protocol}:${dexCode(dex)}:${tokenId}`)
       .row()
       .text('❌ Cancel', 'close:cancel');
-    const prompt = `Close position?\n\n${detail}\n${autoNote}`;
+    const prompt =
+      `🚪 <b>Exit</b> · ${head} [${venue}]\n` +
+      `────────────\n` +
+      valueLine +
+      `After     <b>${after}</b>`;
     try {
-      await ctx.editMessageText(prompt, { reply_markup: kb });
+      await ctx.editMessageText(prompt, { reply_markup: kb, parse_mode: 'HTML' });
     } catch {
-      await ctx.reply(prompt, { reply_markup: kb });
+      await ctx.reply(prompt, { reply_markup: kb, parse_mode: 'HTML' });
     }
   });
 
@@ -3295,7 +3298,7 @@ export function createBot(): Bot {
     if (!(await requireAuth(ctx))) return;
     await ctx.answerCallbackQuery({ text: 'Cancelled' });
     try {
-      await ctx.editMessageText('Close cancelled.');
+      await ctx.editMessageText('Exit dibatalkan.');
     } catch {
       /* ignore */
     }
@@ -4168,15 +4171,16 @@ export function createBot(): Bot {
       clearRevokeSession(s);
       s.step = 'idle';
       const lines = [
-        `🔒 Revoke complete: ${ok.length} ok` +
-          (failed.length ? `, ${failed.length} failed` : ''),
+        `✅ <b>Revoke success</b> · ${ok.length} approval` +
+          (failed.length ? ` · ${failed.length} failed` : ''),
+        '────────────',
       ];
       for (const r of ok.slice(0, 12)) {
-        lines.push(
-          `✅ ${escHtml(r.approval.tokenSymbol)}→${escHtml(r.approval.spenderLabel)}: ${txA(r.link)}`,
-        );
+        lines.push(`${escHtml(r.approval.tokenSymbol)} → ${escHtml(r.approval.spenderLabel)}`);
       }
       if (ok.length > 12) lines.push(`… +${ok.length - 12} more`);
+      const revokeTx = txLineHtml(ok.map((r) => r.link));
+      if (revokeTx) lines.push(revokeTx);
       for (const f of failed.slice(0, 5)) {
         lines.push(
           `❌ ${escHtml(f.approval.tokenSymbol)}→${escHtml(f.approval.spenderLabel)}: ${escHtml(f.error.slice(0, 80))}`,

@@ -394,13 +394,20 @@ async function freshPosition(a) {
 async function confirmExit(msg, a, sell) {
   const p = await freshPosition(a);
   if (!p) return showPositions(msg.messageId);
-  return editHtmlWithButtons([
-    `⚠️ <b>${sell ? "EXIT & SELL" : "EXIT"} ${esc(positionName(p))}?</b>`,
-    `Value: <b>${fmtUsd(valueUsd(p))}</b> · PnL: <b>${signedUsd(pnlUsd(p))}</b> (${signedPct(p.pnl_pct)})`,
-    sell
-      ? "Remove liquidity 100% + claim fees + close, lalu jual token hasil exit ke SOL (token lama di wallet gak disentuh)."
-      : "Remove liquidity 100% + claim fees + close. Token hasil posisi tetap di wallet.",
-  ].join("\n"), msg.messageId, [[{ text: sell ? "✅ Exit & Sell" : "✅ Exit", callback_data: `pos:${sell ? "xsg" : "xg"}:${a}` }, ...backTo(a)]]);
+  return editHtmlWithButtons(exitPrompt(p, sell), msg.messageId, [[{ text: sell ? "✅ Exit & Sell" : "✅ Exit", callback_data: `pos:${sell ? "xsg" : "xg"}:${a}` }, ...backTo(a)]]);
+}
+
+/** Exit confirm, short: value + PnL, then one line on what the button does. */
+export function exitPrompt(p, sell) {
+  const u = unitView(p, currentUnit());
+  return [
+    `🚪 <b>${sell ? "Exit &amp; Sell" : "Exit"}</b> · ${esc(positionName(p))}`,
+    "────────────",
+    `Value     <b>${esc(u.value)}</b>`,
+    `PnL       <b>${esc(u.pnl)} (${esc(signedPct(u.pct))})</b>`,
+    "",
+    sell ? "Withdraw 100% + claim + close, swap token → SOL" : "Withdraw 100% + claim + close, token tetap di wallet",
+  ].join("\n");
 }
 
 /**
@@ -622,8 +629,8 @@ export function repositionSummary(p, strategy) {
   return {
     side: above ? "y" : "x",
     text: above
-      ? `Harga naik lewat range, isinya ${quote}. Posisi ditutup lalu dibuka lagi di BAWAH harga sekarang.`
-      : "Harga turun lewat range, isinya token. Posisi ditutup lalu dibuka lagi di ATAS harga sekarang (token tidak dijual).",
+      ? `Out of range ↑ · isinya ${quote} → reopen di bawah harga`
+      : "Out of range ↓ · isinya token → reopen di atas harga",
     strategy: strategy || null,
   };
 }
@@ -725,14 +732,14 @@ function repoText(p, d, sum) {
   const unit = isPro(p) ? "kolom" : "bin";
   const old = oldWidth(p);
   return [
-    `🔄 <b>Reposition ${esc(positionName(p))}?</b>`,
+    `🔄 <b>Reposition</b> · ${esc(positionName(p))}`,
+    "────────────",
     esc(sum.text),
-    "",
-    `Strategi: <b>${d.strategy ? esc(strategyLabel(d.strategy)) : "belum kebaca, pilih di ⚙️ Atur"}</b>`,
-    `Range baru: <b>${plan.units} ${unit}</b> (${pct1(plan.pct)} ${sum.side === "y" ? "di bawah" : "di atas"} harga)${d.width === old ? " · sama kayak lama" : ` · lama ${old} ${unit}`}`,
-    `Amount: <b>${esc(repoAmountLabel(d.amount, p, sum.side, repoEstSol(p)))}</b>`,
+    `Strategy  <b>${d.strategy ? esc(strategyLabel(d.strategy)) : "pilih di ⚙️ Atur"}</b>`,
+    `Range     <b>${plan.units} ${unit}</b> (${pct1(plan.pct)} ${sum.side === "y" ? "below" : "above"})${d.width === old ? "" : ` · lama ${old}`}`,
+    `Amount    <b>${esc(repoAmountLabel(d.amount, p, sum.side, repoEstSol(p)))}</b>`,
     ...(d.amountError ? [`⚠️ ${esc(d.amountError)}`] : []),
-    `🕐 <i>harga per ${updatedAt()}</i>`,
+    `🕐 <i>${updatedAt()}</i>`,
   ].join("\n");
 }
 
@@ -747,7 +754,7 @@ async function confirmReposition(msg, a, { keepDraft = false } = {}) {
   if (!r) return showPositions(msg.messageId);
   if (!r.sum) {
     repoDraft.delete(a);
-    return editHtmlWithButtons(`🔄 <b>Reposition ${esc(positionName(r.p))}</b>\nPosisi masih in range, belum perlu dipindah.`, msg.messageId, [[{ text: "⬅️ Kembali", callback_data: `pos:v:${a}` }]]);
+    return editHtmlWithButtons(`🔄 <b>Reposition</b> · ${esc(positionName(r.p))}\nMasih in range, belum perlu reposition.`, msg.messageId, [[{ text: "⬅️ Kembali", callback_data: `pos:v:${a}` }]]);
   }
   r.d.amountError = repoAmountError(r.d.amount, { estSol: repoEstSol(r.p), walletSol: r.d.amount?.sol != null ? await walletSolNow() : NaN });
   return editHtmlWithButtons(repoText(r.p, r.d, r.sum), msg.messageId, repoButtons(a, r.d));
@@ -769,13 +776,12 @@ async function repoSettings(msg, a) {
   const solSide = repoSolSide(p, sum.side);
   const est = repoEstSol(p);
   return editHtmlWithButtons([
-    `⚙️ <b>Atur reposition ${esc(positionName(p))}</b>`,
-    `Strategi: <b>${d.strategy ? esc(strategyLabel(d.strategy)) : "-"}</b> · Range: <b>${d.width} ${unit}</b> (${pct1(widthPct(d.width, step, sum.side))})`,
-    `Amount: <b>${esc(repoAmountLabel(d.amount, p, sum.side, est))}</b>`,
-    "Range % = lebar dari harga sekarang ke ujung range.",
-    solSide
-      ? "Amount lebih dari isi posisi lama = sisanya diambil dari wallet. Kurang dari isi = sisanya tetap di wallet."
-      : `Amount = berapa persen ${sum.side === "y" ? quoteSymbol(p) : "token"} hasil posisi lama yang dipasang lagi, sisanya tetap di wallet.`,
+    `⚙️ <b>Reposition settings</b> · ${esc(positionName(p))}`,
+    "────────────",
+    `Strategy  <b>${d.strategy ? esc(strategyLabel(d.strategy)) : "-"}</b>`,
+    `Range     <b>${d.width} ${unit}</b> (${pct1(widthPct(d.width, step, sum.side))})`,
+    `Amount    <b>${esc(repoAmountLabel(d.amount, p, sum.side, est))}</b>`,
+    solSide ? "<i>Amount > isi posisi = top up dari wallet</i>" : `<i>% dari ${sum.side === "y" ? esc(quoteSymbol(p)) : "token"} hasil exit</i>`,
   ].join("\n"), msg.messageId, [
     ...chunk(strats.map((c) => ({ text: d.strategy === c.key ? `✅ ${c.label}` : c.label, callback_data: `pos:rps:${a}:${c.code}` }))),
     widths.map((w) => ({ text: d.width === w.n ? `✅ ${w.label}` : w.label, callback_data: `pos:rpw:${a}:${w.key}` })),
