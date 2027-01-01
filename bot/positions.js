@@ -8,7 +8,7 @@ import { getWallet, getConnection, swapToken, normalizeMint, getWalletBalances }
 import { PublicKey } from "@solana/web3.js";
 import { loadPositions, removePosition, addPosition, addHistory, loadSettings, saveSettings } from "../store.js";
 import { getSession, resetSession } from "./session.js";
-import { fmtUsd, shortAddr, solscanTx, solscanAccount, strategyLabel } from "./format.js";
+import { fmtUsd, shortAddr, txLine, txLink, solscanAccount, strategyLabel } from "./format.js";
 import { strategyChoices, resolveStrategy, chunk, listCustom } from "./custom-strat.js";
 import { log } from "../logger.js";
 import { removeAutoCfg } from "../auto-flip.js";
@@ -320,14 +320,13 @@ async function doClaim(msg, a, sell = false) {
   const res = await (isPro(p) ? claimFeesPro : claimFees)({ position_address: p.position, pool_address: p.pool });
   if (res.dry_run) return sendMessageWithButtons("🧪 DRY RUN — claim tidak dikirim.", [MENU_ROW]);
   if (!res.success) return sendMessageWithButtons(`❌ Claim gagal: ${res.error}`, [MENU_ROW]);
-  const txs = (res.txs || []).map(solscanTx).join("\n");
-  const lines = [`✅ Fees ${positionName(p)} diklaim.`, txs];
+  const lines = [`✅ Fees <b>${esc(positionName(p))}</b> diklaim.`, txLine(res.txs)];
   if (sell) lines.push(await sellClaimed(p, mint, before));
-  return sendMessageWithButtons(lines.filter(Boolean).join("\n"), [MENU_ROW]);
+  return sendHtmlWithButtons(lines.filter(Boolean).join("\n"), [[{ text: "📊 Lihat posisi", callback_data: `pos:r:${p.position}` }, { text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
 }
 
 async function sellClaimed(p, mint, before) {
-  const label = p.pair?.split("-")[0] || "token";
+  const label = esc(p.pair?.split("-")[0] || "token");
   if (!mint) return "Fee cuma SOL, gak ada yang dijual.";
   if (before == null) return `⚠️ ${label} gak dijual: saldo awal gagal dibaca.`;
   try {
@@ -339,11 +338,11 @@ async function sellClaimed(p, mint, before) {
     }
     if (delta === 0n) return `Fee ${label} 0, gak ada yang dijual.`;
     const r = await swapToken({ input_mint: mint, output_mint: "So11111111111111111111111111111111111111112", amount: 0, amount_raw: delta.toString() });
-    if (r?.success) return `↩️ Fee ${label} → SOL (${solscanTx(r.tx)})`;
-    return `⚠️ Gagal jual fee ${label}: ${r?.error || "unknown"}`;
+    if (r?.success) return `↩️ Fee ${label} → SOL (${txLink(r.tx)})`;
+    return `⚠️ Gagal jual fee ${label}: ${esc(r?.error || "unknown")}`;
   } catch (e) {
     log("sell_error", `claim sell ${mint}: ${e.message}`);
-    return `⚠️ Gagal jual fee ${label}: ${e.message}`;
+    return `⚠️ Gagal jual fee ${label}: ${esc(e.message)}`;
   }
 }
 
@@ -376,7 +375,7 @@ async function confirmExit(msg, a, sell) {
  * pre-close balance nothing is sold (no guessing).
  */
 export async function sellExited(p, mint, before, { readRaw = tokenRaw, swap = swapToken, delayMs = 400 } = {}) {
-  const label = p.pair?.split("-")[0] || shortAddr(mint || "");
+  const label = esc(p.pair?.split("-")[0] || shortAddr(mint || ""));
   if (!mint) return [];
   if (before == null) return [`⚠️ ${label} gak dijual: saldo sebelum exit gagal dibaca. Token ada di wallet.`];
   try {
@@ -388,11 +387,11 @@ export async function sellExited(p, mint, before, { readRaw = tokenRaw, swap = s
     }
     if (delta === 0n) return ["Tidak ada token posisi yang perlu dijual."];
     const r = await swap({ input_mint: mint, output_mint: "So11111111111111111111111111111111111111112", amount: 0, amount_raw: delta.toString() });
-    if (r?.success) return [`↩️ ${label} → SOL (${solscanTx(r.tx)})`];
-    return [`⚠️ Gagal jual ${label}: ${r?.error || "unknown"}`];
+    if (r?.success) return [`↩️ ${label} → SOL (${txLink(r.tx)})`];
+    return [`⚠️ Gagal jual ${label}: ${esc(r?.error || "unknown")}`];
   } catch (e) {
     log("sell_error", `exit sell ${mint}: ${e.message}`);
-    return [`⚠️ Gagal jual ${label}: ${e.message}`];
+    return [`⚠️ Gagal jual ${label}: ${esc(e.message)}`];
   }
 }
 
@@ -493,12 +492,11 @@ async function doExit(msg, a, sell) {
   }
   const cardSent = await cardPromise;
   getSession().data.posList = null; // list is stale after an exit; other session state stays
-  const txs = [...(res.claim_txs || []), ...(res.close_txs || [])].map(solscanTx).join("\n");
-  return sendMessageWithButtons([
-    sell ? "✅ EXIT & SELL SELESAI" : "✅ EXIT SELESAI",
-    cardSent ? null : (() => { const u = unitView(p, currentUnit()); return `PnL: ${u.pnl} (${signedPct(u.pct)})`; })(),
-    `Posisi: ${shortAddr(p.position)} (${positionName(p)})${res.already_closed ? " — sudah tertutup on-chain" : ""}`,
-    txs ? `Tx:\n${txs}` : null,
+  return sendHtmlWithButtons([
+    sell ? "✅ <b>EXIT &amp; SELL SELESAI</b>" : "✅ <b>EXIT SELESAI</b>",
+    cardSent ? null : (() => { const u = unitView(p, currentUnit()); return `PnL: ${esc(u.pnl)} (${esc(signedPct(u.pct))})`; })(),
+    `Posisi: ${shortAddr(p.position)} (${esc(positionName(p))})${res.already_closed ? " · sudah tertutup on-chain" : ""}`,
+    txLine([...(res.claim_txs || []), ...(res.close_txs || [])]),
     ...sold,
   ].filter(Boolean).join("\n"), [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
 }
@@ -806,13 +804,13 @@ async function doReposition(msg, a) {
     });
     repoDraft.delete(a);
     if (res.dry_run) return sendMessageWithButtons("🧪 DRY RUN · reposition tidak dikirim.", [MENU_ROW]);
-    const oldTxs = (res.close_txs || []).map(solscanTx);
+    const oldTxs = res.close_txs || [];
     if (!res.success) {
       if (res.close_txs?.length) {
         // The old position is gone: forget it like an exit.
         removePosition(p.position); removeAutoCfg(p.position); forgetWatched(p.position);
         const tail = res.uncertain ? "Cek 📊 Positions sebelum coba lagi." : "Aset hasil exit ada di wallet, belum ada posisi baru.";
-        return sendMessageWithButtons([`⚠️ Posisi lama sudah ditutup, tapi posisi baru gagal dibuka: ${res.error}`, tail, ...oldTxs].join("\n"), [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
+        return sendHtmlWithButtons([`⚠️ Posisi lama sudah ditutup, tapi posisi baru gagal dibuka: ${esc(res.error)}`, tail, txLine(oldTxs)].filter(Boolean).join("\n"), [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
       }
       return sendMessageWithButtons(`❌ Reposition gagal: ${res.error}`, [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
     }
@@ -824,12 +822,12 @@ async function doReposition(msg, a) {
       min_bin: d.bin_range.min, max_bin: d.bin_range.max, opened_at: new Date().toISOString(), alerted: false,
     });
     getSession().data.posList = null;
-    return sendMessageWithButtons([
-      `✅ Reposition ${positionName(p)}`,
-      res.side === "y" ? `${quoteSymbol(p)} dipasang lagi di bawah harga.` : "Token dipasang lagi di atas harga.",
-      `Posisi baru: ${res.position}`,
-      ...oldTxs, ...(d.txs || []).map(solscanTx),
-    ].join("\n"), [[{ text: "📊 Lihat posisi", callback_data: `pos:r:${res.position}` }], MENU_ROW]);
+    return sendHtmlWithButtons([
+      `✅ <b>Reposition ${esc(positionName(p))}</b>`,
+      res.side === "y" ? `${esc(quoteSymbol(p))} dipasang lagi di bawah harga.` : "Token dipasang lagi di atas harga.",
+      `Posisi baru: <code>${res.position}</code>`,
+      txLine([...oldTxs, ...(d.txs || [])]),
+    ].filter(Boolean).join("\n"), [[{ text: "📊 Lihat posisi", callback_data: `pos:r:${res.position}` }, { text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
   } finally {
     repoBusy.delete(a);
   }

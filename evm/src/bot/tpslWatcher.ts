@@ -26,6 +26,7 @@ import { computePositionPnl } from '../pnl/compute.js';
 import { computeLadderFill } from '../chain/flip.js';
 import { executeFlipLadder, resumeAllPendingFlips } from './flipService.js';
 import { formatUsd } from '../price/dexscreener.js';
+import { escHtml, txLineHtml } from './txLinks.js';
 
 const POLL_MS = 30_000;
 const CONFIRM_MS = 5_000;
@@ -116,12 +117,15 @@ function classify(
   return null;
 }
 
-async function notifyAll(bot: Bot, text: string): Promise<void> {
+async function notifyAll(bot: Bot, text: string, html = false): Promise<void> {
   const ids = [...config.allowedUserIds];
   for (const uid of ids) {
     try {
       await bot.api.sendMessage(uid, text, {
         link_preview_options: { is_disabled: true },
+        ...(html
+          ? { parse_mode: 'HTML' as const, reply_markup: { inline_keyboard: [[{ text: '📊 Positions', callback_data: 'evm:pos' }]] } }
+          : {}),
       });
     } catch (e) {
       console.warn('[tpsl] notify', uid, e instanceof Error ? e.message : e);
@@ -261,7 +265,7 @@ async function executeClose(
     let withdrawalUsd = 0;
     let symbol0 = '';
     let symbol1 = '';
-    let txLink = '';
+    const txLinks: string[] = [];
 
     if (u.ladderId) {
       // Every rung, sequentially — a partial close leaves the ladder unbalanced, so a
@@ -277,7 +281,7 @@ async function executeClose(
       withdrawalUsd = res.withdrawalUsd;
       symbol0 = res.closed[0]?.symbol0 ?? '';
       symbol1 = res.closed[0]?.symbol1 ?? '';
-      txLink = res.closed[res.closed.length - 1]?.txLink ?? '';
+      for (const c of res.closed) if (c.txLink && !txLinks.includes(c.txLink)) txLinks.push(c.txLink);
       if (res.failed.length > 0) {
         throw new Error(
           `closed ${res.closed.length}/${u.tokenIds.length} rungs — still open: ` +
@@ -292,17 +296,18 @@ async function executeClose(
       withdrawalUsd = r.withdrawalUsd;
       symbol0 = r.symbol0;
       symbol1 = r.symbol1;
-      txLink = r.txLink;
+      txLinks.push(r.txLink);
     }
 
     for (const id of u.tokenIds) setPositionTpSl(chainId, id, { enabled: false });
 
     await notifyAll(
       bot,
-      `✅ ${kind.toUpperCase()} closed ${label} · ${formatUsd(withdrawalUsd)}\n` +
-        `${received0.toFixed(6)} ${symbol0} + ${received1.toFixed(6)} ${symbol1}\n` +
-        `↗️ ${txLink}\n` +
-        `_(leftover tokens: /tokens if needed)_`,
+      `✅ ${kind.toUpperCase()} closed ${escHtml(label)} · ${formatUsd(withdrawalUsd)}\n` +
+        `${received0.toFixed(6)} ${escHtml(symbol0)} + ${received1.toFixed(6)} ${escHtml(symbol1)}\n` +
+        `${txLineHtml(txLinks) ?? ''}\n` +
+        `<i>(leftover tokens: /tokens if needed)</i>`,
+      true,
     );
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
@@ -378,7 +383,7 @@ async function autoFlipPass(bot: Bot): Promise<void> {
           dex: ladder.rungs[0].dex,
           askWidthMode: prefs.askWidthMode,
           askWidthPercent: prefs.askWidthPercent,
-          notify: async (t) => notifyAll(bot, `🤖 Auto-flip\n${t}`),
+          notify: async (t) => notifyAll(bot, `🤖 Auto-flip\n${t}`, true),
         });
         if (!res.ok) await notifyAll(bot, `🤖 Auto-flip skipped\n${res.message}`);
       } catch (e) {
@@ -402,7 +407,7 @@ async function tick(bot: Bot): Promise<void> {
     // may have neither TP/SL nor auto-flip on and still be owed the second half of a
     // flip they asked for.
     try {
-      await resumeAllPendingFlips((t) => notifyAll(bot, t));
+      await resumeAllPendingFlips((t) => notifyAll(bot, t, true));
     } catch (e) {
       console.error('[flip] resume pass', e);
     }

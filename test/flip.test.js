@@ -6,7 +6,7 @@ import path from "node:path";
 
 process.env.STORE_DIR = fs.mkdtempSync(path.join(os.tmpdir(), "dlmm-flip-"));
 const auto = await import("../auto-flip.js");
-const { selectFlipBins } = await import("../engine/dlmm.js");
+const { selectFlipBins, flipAddRange } = await import("../engine/dlmm.js");
 const menu = await import("../bot/flip-menu.js");
 
 const A = "AbXUsns6ktWpZmJs9DHRddPUjTN7L7VqHVsWhqAdtiLB";
@@ -220,4 +220,23 @@ test("flip leftover: price one bin up while the add lands leaves ~1 bin step in 
   assert.equal(flipLeftover({ have: 174n, baseline: 0n, amount: 253957601226n, side: "token" }), 0n, "dust is not worth a tx");
   assert.equal(flipLeftover({ have: 5_000_000_000n, baseline: 5_000_000_000n, amount: 1000n, side: "token" }), 0n, "tokens bos already held are never touched");
   assert.equal(flipLeftover({ have: 1_001_000_000n, baseline: 1_000_000_000n, amount: 9_000_000_000n, side: "sol" }), 0n, "under 0.002 SOL + 0.1% stays");
+});
+
+test("flip result: tx as short links, name escaped, auto notif gets 📊 Positions", async () => {
+  const { resultText } = await import("../bot/flip-menu.js");
+  const ok = resultText("A<B-SOL", "token", "spot", { success: true, range: [1, 5], activeBin: 3, remove_txs: ["R1"], add_txs: ["D1", "D2"] });
+  assert.match(ok, /Withdraw &amp; Add · A&lt;B-SOL/);
+  assert.match(ok, /Tx: <a href="https:\/\/solscan\.io\/tx\/R1">tx 1<\/a> · <a href="https:\/\/solscan\.io\/tx\/D1">tx 2<\/a> · <a href="https:\/\/solscan\.io\/tx\/D2">tx 3<\/a>$/);
+  assert(!/^https:/m.test(ok), "no bare URL line");
+  const part = resultText("X", "sol", "spot", { success: false, partial: true, error: "a<b", remove_txs: ["R1"] });
+  assert.match(part, /add gagal: a&lt;b/);
+  assert.match(part, /Tx: <a href="https:\/\/solscan\.io\/tx\/R1">tx<\/a>/);
+});
+
+test("flip re-add covers the whole side of the position (no empty bins at the edge)", () => {
+  // Real case SF-SOL: position -622..-500, token bins -526..-501, bin -500 empty (SOL deploy ended at the active bin)
+  assert.deepEqual(flipAddRange({ side: "token", fromBinId: -526, toBinId: -501, lower: -622, upper: -500 }), { fromBinId: -526, toBinId: -500 });
+  assert.deepEqual(flipAddRange({ side: "sol", fromBinId: -600, toBinId: -530, lower: -622, upper: -500 }), { fromBinId: -622, toBinId: -530 });
+  // unknown edges: keep the old range
+  assert.deepEqual(flipAddRange({ side: "token", fromBinId: 1, toBinId: 5, lower: null, upper: null }), { fromBinId: 1, toBinId: 5 });
 });

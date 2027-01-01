@@ -20,5 +20,15 @@ export function fmtUsd(n) {
 export const solscanTx = (sig) => `https://solscan.io/tx/${sig}`;
 export const solscanAccount = (addr) => `https://solscan.io/account/${addr}`;
 
+const escAttr = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+/** HTML link with a short label instead of the full Solscan URL. */
+export const txLink = (sig, label = "tx") => `<a href="${escAttr(solscanTx(sig))}">${escAttr(label)}</a>`;
+/** One HTML line for every tx of an action: "Tx: tx" or "Tx: tx 1 · tx 2 · tx 3". null when none. */
+export function txLine(sigs) {
+  const list = (sigs || []).filter(Boolean);
+  if (!list.length) return null;
+  return `Tx: ${list.length === 1 ? txLink(list[0]) : list.map((s, i) => txLink(s, `tx ${i + 1}`)).join(" · ")}`;
+}
+
 const STRATEGY_LABELS = { spot: "Spot", bid_ask: "Bid-Ask", curve: "Curve", wave: "Wave" };
 export const strategyLabel = (s) => STRATEGY_LABELS[s] || customLabel(s) || s;

@@ -729,6 +729,17 @@ export function selectFlipBins(bins, activeBin, side) {
   };
 }
 
+/**
+ * Bins the flipped asset is put back into: the whole side of the position, not only the bins
+ * that held it. Token side runs to the position's upper edge, SOL side down to its lower edge.
+ * Bins on that side that were empty (e.g. the top bin of a SOL deploy, which ends at the active
+ * bin) used to stay empty after a token flip. addBackClassic still clamps to the live active bin.
+ */
+export function flipAddRange({ side, fromBinId, toBinId, lower, upper }) {
+  if (side === "token") return { fromBinId, toBinId: Number.isInteger(upper) ? Math.max(toBinId, upper) : toBinId };
+  return { fromBinId: Number.isInteger(lower) ? Math.min(fromBinId, lower) : fromBinId, toBinId };
+}
+
 /** Read-only plan: which bins would be flipped and how much is in them. */
 export async function planWithdrawAdd({ pool_address, position_address, side }) {
   poolCache.delete(pool_address);
@@ -829,8 +840,9 @@ export async function withdrawAndAdd({ pool_address, position_address, side, str
     let amount = after - before;
     if (amount > plan.amountRaw) amount = plan.amountRaw;
     if (amount <= 0n) throw new Error("Saldo hasil withdraw tidak terbaca");
-    resume = { kind: "dlmm", side, mint: plan.mint, amount: amount.toString(), fromBinId: plan.fromBinId, toBinId: plan.toBinId };
-    const res = await addBackClassic({ conn, wallet, pool_address, positionPubKey, side, strategy, strategyType, amount, fromBinId: plan.fromBinId, toBinId: plan.toBinId, addTxs, beforeSend, baseline: before, mint: plan.mint });
+    const range = flipAddRange({ side, fromBinId: plan.fromBinId, toBinId: plan.toBinId, lower: plan.lower, upper: plan.upper });
+    resume = { kind: "dlmm", side, mint: plan.mint, amount: amount.toString(), ...range };
+    const res = await addBackClassic({ conn, wallet, pool_address, positionPubKey, side, strategy, strategyType, amount, ...range, addTxs, beforeSend, baseline: before, mint: plan.mint });
     return { success: true, plan, activeBin: res.active, range: [res.lo, res.hi], amountRaw: res.use, remove_txs: removeTxs, add_txs: addTxs };
   } catch (e) {
     log("flip_error", e.message);

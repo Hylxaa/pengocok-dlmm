@@ -4,7 +4,7 @@ import { getWalletBalances } from "../engine/wallet.js";
 import { loadSettings, saveSettings, addPosition } from "../store.js";
 import { getSession, resetSession, resetSession as resetSessionNow } from "./session.js";
 import config from "../config.js";
-import { fmtNum, fmtUsd, shortAddr, solscanTx, strategyLabel } from "./format.js";
+import { fmtNum, fmtUsd, shortAddr, txLine, strategyLabel } from "./format.js";
 import { feeModeLabel } from "./pool-card.js";
 import { getActiveColumnPro, deployPositionPro } from "../engine/dlmmPro.js";
 import { log } from "../logger.js";
@@ -591,17 +591,16 @@ async function onConfirm(msg, _arg, mainMenu) {
     alerted: false,
   });
   resetSession();
-  const txs = (res.txs || []).map((t) => solscanTx(t)).join("\n");
-  await sendMessage([
-    "✅ DEPLOY SUKSES",
-    `Pool: ${res.pool_name || d.pool.name}${pro ? " · DLMM Pro" : ""}`,
-    `Posisi: ${res.position}`,
+  await sendHtmlWithButtons([
+    "✅ <b>DEPLOY SUKSES</b>",
+    `Pool: ${esc(res.pool_name || d.pool.name)}${pro ? " · DLMM Pro" : ""}`,
+    `Posisi: <code>${res.position}</code>`,
     pro
       ? `Ticks: ${res.ticks[0]} → ${res.ticks[1]} · ${res.ranges} range · ≈ -${fmtNum(res.downside_pct, 1)}%`
       : `Bins: ${res.bin_range.min} → ${res.bin_range.max} (aktif ${res.bin_range.active})`,
     `Harga: ${fmtNum(res.price_range.min, 10)} → ${fmtNum(res.price_range.max, 10)}`,
-    txs ? `Tx:\n${txs}` : null,
-  ].filter(Boolean).join("\n"));
+    txLine(res.txs),
+  ].filter(Boolean).join("\n"), [[{ text: "📊 Lihat posisi", callback_data: `pos:r:${res.position}` }, { text: "📊 Positions", callback_data: "pos" }]]);
   return mainMenu();
 }
 

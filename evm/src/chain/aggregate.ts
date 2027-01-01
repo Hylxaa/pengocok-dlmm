@@ -23,6 +23,7 @@ import {
   type RelayQuote,
 } from './relay.js';
 import { formatUnits } from './tokens.js';
+import { escHtml, txA } from '../bot/txLinks.js';
 
 export type QuoteProvider = 'relay' | 'across';
 
@@ -429,24 +430,21 @@ export function formatAggregatedResult(
   const same = p.fromChain === p.toChain;
   const lines = [
     same
-      ? `✅ Swapped ${p.amountInFormatted} ${p.from.symbol} → ~${p.amountOutFormatted} ${p.to.symbol}`
-      : `✅ Bridged ${p.amountInFormatted} ${p.from.symbol} → ~${p.amountOutFormatted} ${p.to.symbol}`,
+      ? `✅ Swapped ${p.amountInFormatted} ${escHtml(p.from.symbol)} → ~${p.amountOutFormatted} ${escHtml(p.to.symbol)}`
+      : `✅ Bridged ${p.amountInFormatted} ${escHtml(p.from.symbol)} → ~${p.amountOutFormatted} ${escHtml(p.to.symbol)}`,
     same
       ? `${CHAINS[p.fromChain].name} · via ${providerLabel(r.provider)}`
       : `${CHAINS[p.fromChain].name} → ${CHAINS[p.toChain].name} · via ${providerLabel(r.provider)}`,
   ];
-  for (const tx of r.originTxs) {
-    lines.push(`Origin tx: ${tx.link}`);
-  }
-  if (r.destTxHashes.length) {
-    for (const h of r.destTxHashes) {
-      if (h.startsWith('0x') && isSupportedChainId(p.toChain)) {
-        lines.push(`Dest tx: ${txUrl(p.toChain, h)}`);
-      } else {
-        lines.push(`Dest: ${h}`);
-      }
-    }
-  }
+  // Short links (HTML): "Tx: tx 1 · tx 2" for origin, "Dest: tx" for the destination chain.
+  const origin = r.originTxs.map((tx, i, all) => txA(tx.link, all.length > 1 ? `tx ${i + 1}` : 'tx'));
+  if (origin.length) lines.push(`Tx: ${origin.join(' · ')}`);
+  const dest = r.destTxHashes.map((h, i, all) =>
+    h.startsWith('0x') && isSupportedChainId(p.toChain)
+      ? txA(txUrl(p.toChain, h), all.length > 1 ? `tx ${i + 1}` : 'tx')
+      : escHtml(h.slice(0, 18)),
+  );
+  if (dest.length) lines.push(`Dest: ${dest.join(' · ')}`);
   if (r.requestId) lines.push(`Request: ${r.requestId.slice(0, 18)}…`);
   if (r.depositTxHash) lines.push(`Deposit: ${r.depositTxHash.slice(0, 14)}…`);
   return lines.join('\n');

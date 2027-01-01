@@ -42,6 +42,7 @@ import {
 import type { MintResult } from '../chain/mint.js';
 import type { Address } from 'viem';
 import { computePositionPnl } from '../pnl/compute.js';
+import { escHtml, txLineHtml } from './txLinks.js';
 
 /** Real (non-internal) withdrawals + fees already taken out of a set of positions. */
 function realizedOut(
@@ -444,7 +445,7 @@ export async function executeFlipLadder(params: {
   const quoteMeta = await getTokenMeta(chainId, flip.quoteToken);
   const partial =
     flip.quoteReturned > 0n
-      ? `\nUnfilled quote returned to wallet: ${quoteHuman.toFixed(6)} ${quoteMeta.symbol}` +
+      ? `\nUnfilled quote returned to wallet: ${quoteHuman.toFixed(6)} ${escHtml(quoteMeta.symbol)}` +
         ` (${formatUsd(quoteReturnedUsd)})`
       : '';
   const failedNote =
@@ -463,11 +464,11 @@ export async function executeFlipLadder(params: {
           ` up to where the bid opened — +${((flip.askPlan.ceilingRatio - 1) * 100).toFixed(0)}%`
         : `ceiling +${askWidthPercent}% from spot`) +
       `, weighted toward the top\n` +
-      `Redeployed ${baseHuman.toFixed(6)} ${baseMeta.symbol} (bid was ${(flip.filled * 100).toFixed(0)}% filled)\n` +
+      `Redeployed ${baseHuman.toFixed(6)} ${escHtml(baseMeta.symbol)} (bid was ${(flip.filled * 100).toFixed(0)}% filled)\n` +
       `Cost basis carried: ${formatUsd(basis)} — PnL stays continuous across the flip` +
       partial +
       failedNote +
-      `\n↗️ ${mint.txLink}`,
+      `\n${txLineHtml([mint.txLink])}`,
   );
 
   return { ok: true, message: 'flipped', newLadderId };
@@ -592,10 +593,10 @@ export async function resumePendingFlip(params: {
   await notify(
     `🔁 Ask ladder recovered · gen ${pending.generation + 1}\n` +
       `${rungCount} rungs, ${pending.askWidthMode === 'mirror' ? 'retracing to the bid open' : `ceiling +${pending.askWidthPercent}%`}\n` +
-      `Redeployed ${humanToFloat(amount, meta.decimals).toFixed(6)} ${meta.symbol}` +
+      `Redeployed ${humanToFloat(amount, meta.decimals).toFixed(6)} ${escHtml(meta.symbol)}` +
       (amount < parked ? ` (wallet held less than parked — basis prorated)` : '') +
       `\nCost basis ${formatUsd(basis)} carried\n` +
-      `↗️ ${mint.txLink}`,
+      `${txLineHtml([mint.txLink])}`,
   );
 
   return { ok: true, message: 'resumed', newLadderId };
@@ -610,7 +611,7 @@ export async function resumeAllPendingFlips(
     try {
       const res = await resumePendingFlip({ pending, notify });
       // Only surface failures — a silent success already sends its own notification.
-      if (!res.ok) await notify(res.message);
+      if (!res.ok) await notify(escHtml(res.message));
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       console.error('[flip] resume', pending.id, msg);

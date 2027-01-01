@@ -209,7 +209,7 @@ export async function sendHtmlWithReplyKeyboard(html, keyboard = REPLY_KEYBOARD)
 export async function sendHtmlWithButtons(html, inlineKeyboard) {
   if (!TOKEN || !chatId) return;
   return postTelegram("sendMessage", {
-    text: String(html).slice(0, 4096), parse_mode: "HTML",
+    text: String(html).slice(0, 4096), parse_mode: "HTML", link_preview_options: { is_disabled: true },
     reply_markup: { inline_keyboard: inlineKeyboard },
   });
 }
@@ -218,7 +218,7 @@ export async function editHtmlWithButtons(html, messageId, inlineKeyboard) {
   if (!TOKEN || !chatId || !messageId) return null;
   _lastEdits.delete(`${messageId}_btn`);
   return postTelegram("editMessageText", {
-    message_id: messageId, text: String(html).slice(0, 4096), parse_mode: "HTML",
+    message_id: messageId, text: String(html).slice(0, 4096), parse_mode: "HTML", link_preview_options: { is_disabled: true },
     reply_markup: { inline_keyboard: inlineKeyboard },
   });
 }
