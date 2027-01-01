@@ -3315,7 +3315,13 @@ export function createBot(): Bot {
     // One-off close target: the saved preference stays as it is.
     const prefs = { ...getUserPrefs(ctx.from!.id), closeSwapTarget: target };
     await ctx.answerCallbackQuery({ text: 'Closing…' });
-    const to = target === 'eth' ? CHAINS[s.chainId].nativeSymbol : primaryStableSymbol(s.chainId);
+    const tracked = getTrackedPosition(tokenId.toString(), s.chainId);
+    const to =
+      target === 'eth'
+        ? CHAINS[s.chainId].nativeSymbol
+        : tracked
+          ? pairStableSymbol(s.chainId, tracked.token0, tracked.token1)
+          : primaryStableSymbol(s.chainId);
     try {
       await ctx.editMessageText(`⏳ Exit #${tokenId} → ${to}…`);
     } catch {
@@ -5593,6 +5599,34 @@ async function executeClosePosition(
       syncSessionFromPrefs(ctx.from.id);
     }
 
+    // Zapout runs BEFORE the card so its result joins the same message (card + caption).
+    let zap: { sold: string[]; txs: string[]; notes: string[] } = { sold: [], txs: [], notes: [] };
+    // Close mode (Settings): 'off' = close only, 'eth' = zap to native,
+    // 'usdg' = zap to the stable the position is paired with (USDT pool stays USDT), else the chain stable.
+    const zapTo =
+      prefs.closeSwapTarget === 'off'
+        ? null
+        : prefs.closeSwapTarget === 'usdg'
+          ? pairStableSymbol(chainId, result.token0, result.token1, result.symbol0, result.symbol1)
+          : CHAINS[chainId].nativeSymbol;
+    if (zapTo) {
+      const mode = prefs.closeSwapTarget === 'usdg' ? 'usdg' : 'eth';
+      const dest = zapTo;
+      const progress = await ctx.reply(`⏳ Posisi ditutup, swap ke ${dest}…`).catch(() => null);
+      try {
+        const { swapAfterClose } = await import('../chain/swap.js');
+        const r = await swapAfterClose(chainId, mode, [
+          { address: result.token0, symbol: result.symbol0, amount: rec0 },
+          { address: result.token1, symbol: result.symbol1, amount: rec1 },
+        ]);
+        zap = { sold: r.sold, txs: r.txs, notes: r.notes };
+      } catch (e) {
+        const msg = e instanceof Error ? e.message : String(e);
+        zap.notes.push(`Swap ke ${dest} gagal (posisi tetap tertutup): ${msg.slice(0, 200)}`);
+      }
+      if (progress) await ctx.api.deleteMessage(progress.chat.id, progress.message_id).catch(() => undefined);
+    }
+
     // Close result goes under the PnL card as its caption; plain text only if the card fails.
     const closeText = closeCaption({
       rungs: closedRungs.length,
@@ -5600,6 +5634,10 @@ async function executeClosePosition(
       received: `${result.amount0Human.toFixed(6)} ${result.symbol0} + ${result.amount1Human.toFixed(6)} ${result.symbol1}`,
       valueUsd: formatUsd(result.withdrawalUsd),
       txUrls: closedRungs.map((c) => c.txLink),
+      sold: zap.sold,
+      swapTxs: zap.txs,
+      notes: zap.notes,
+      zapTo,
     });
     const closeKb = new InlineKeyboard().text('📊 Positions', 'evm:pos');
     let closeSent = false;
@@ -5634,6 +5672,7 @@ async function executeClosePosition(
           pnlPct: depositsUsd > 1e-6 ? (pnlUsd / depositsUsd) * 100 : null,
         },
         exit: true,
+        exitLabel: zapTo ? `ZAP TO ${zapTo}` : 'MANUAL EXIT',
       });
       await ctx.replyWithPhoto(new InputFile(card, `close-${tokenId}.png`), {
         caption: closeText,
@@ -5648,39 +5687,7 @@ async function executeClosePosition(
       await ctx.reply(closeText, { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup: closeKb });
     }
 
-    if (prefs.closeSwapTarget !== 'off') {
-      const mode = prefs.closeSwapTarget === 'usdg' ? 'usdg' : 'eth';
-      const dest =
-        mode === 'eth'
-          ? CHAINS[chainId].nativeSymbol
-          : primaryStableSymbol(chainId);
-      try {
-        const zapNote =
-          mode === 'usdg'
-            ? `🔄 Zapout → ${dest}: GMGN meme→${CHAINS[chainId].nativeSymbol}, then Uniswap → ${dest}…\n_(GMGN only exits to native)_`
-            : `🔄 Zapout via GMGN → ${dest}…\n_(only this close · needs gmgn-cli + API key)_`;
-        await ctx.reply(zapNote);
-        const { swapAfterClose } = await import('../chain/swap.js');
-        const { lines } = await swapAfterClose(chainId, mode, [
-          { address: result.token0, symbol: result.symbol0, amount: rec0 },
-          { address: result.token1, symbol: result.symbol1, amount: rec1 },
-        ]);
-        if (lines.length) {
-          await ctx.reply(`Zapout:\n${lines.join('\n')}`, {
-            link_preview_options: { is_disabled: true },
-          });
-        } else {
-          await ctx.reply('Zapout: nothing to swap from this position.');
-        }
-      } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        await ctx.reply(
-          `⚠️ Position closed OK, but GMGN zapout failed:\n${msg.slice(0, 400)}\n\n` +
-            `_Configure gmgn-cli + ~/.config/gmgn API key to sell leftovers._`,
-          { parse_mode: 'Markdown' },
-        );
-      }
-    }
+
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     if (protocol === 'v4' && (await offerSalvage(ctx, chainId, tokenId))) return;
@@ -7002,7 +7009,7 @@ async function showPositionDetail(
   void venue;
   const id = `${ver}:${dCode}:${p.tokenId}`;
   const native = CHAINS[chainId].nativeSymbol;
-  const stable = primaryStableSymbol(chainId);
+  const stable = pairStableSymbol(chainId, p.token0, p.token1);
   const lineage = group.ladderId ? getFlipLineageFor(chainId, p.tokenId.toString()) : null;
   const canFlip = group.ladderId && ver === 'v4' && lineage?.side !== 'ask' && fill && fill.baseAcquired > 0n;
   const kb = new InlineKeyboard()
@@ -8064,4 +8071,28 @@ async function replyScreenerFilters(ctx: Context, edit: boolean): Promise<void> 
     .row();
 
   await sendOrEditRich(ctx, html, kb, edit);
+}
+
+/**
+ * Stable a close→stable zap ends in, as a label: the stable the pair already holds
+ * (USDT pool → USDT), else the chain's primary stable. Mirrors zapTargetStable() in chain/swap.ts.
+ */
+function pairStableSymbol(
+  chainId: SupportedChainId,
+  token0: string | null | undefined,
+  token1: string | null | undefined,
+  symbol0?: string,
+  symbol1?: string,
+): string {
+  const c = CHAINS[chainId];
+  const pair = [token0, token1].map((t) => String(t ?? '').toLowerCase());
+  for (const [addr, sym] of [
+    [c.usdg, 'USDG'],
+    [c.usdt, 'USDT'],
+    [c.usdc, 'USDC'],
+  ] as const) {
+    const i = addr ? pair.indexOf(addr.toLowerCase()) : -1;
+    if (i >= 0) return (i === 0 ? symbol0 : symbol1) || sym;
+  }
+  return primaryStableSymbol(chainId);
 }

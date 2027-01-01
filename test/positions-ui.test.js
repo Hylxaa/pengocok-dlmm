@@ -236,13 +236,37 @@ test("PnL card shows the pool kind pill: DLMM or DLMM PRO", async () => {
 
 test("exit result is one caption under the card: name, Nilai, PnL, short tx link, sell lines", () => {
   const p = { ...P, in_range: true, total_value_true_usd: 435.12, pnl_true_usd: -0.26, pnl_pct: -0.06 };
-  const c = pos.exitCaption(p, { sell: true, txs: ["SIG1"], sold: ["Tidak ada token posisi yang perlu dijual."] });
+  const c = pos.exitCaption(p, { sell: true, txs: ["SIG0", "SIG1"], sold: ["Sold      <b>free → SOL</b>"], sellTx: "SIG2" });
   const lines = c.split("\n");
   assert.match(lines[0], /^✅ <b>Exit &amp; Sell selesai<\/b> · /);
   assert.equal(lines[1], "────────────");
   assert.match(c, /Nilai     <b>\$435\.12<\/b>/);
   assert.match(c, /PnL       <b>-\$0\.26 \(-0\.06%\)<\/b>/);
-  assert.match(c, /Tx: <a href="https:\/\/solscan\.io\/tx\/SIG1">tx<\/a>/);
-  assert.equal(lines.at(-1), "Tidak ada token posisi yang perlu dijual.");
+  // every tx on ONE line, one short link per step (exit = last exit tx)
+  assert.equal(lines.at(-1), 'Tx: <a href="https://solscan.io/tx/SIG1">exit</a> · <a href="https://solscan.io/tx/SIG2">sell</a>');
+  assert.equal(c.match(/<a /g).length, 2);
   assert.match(pos.exitCaption(p, {}), /^✅ <b>Posisi ditutup<\/b>/);
+});
+
+test("result messages carry a single Positions button, no separate 'Lihat posisi'", () => {
+  for (const f of ["bot/positions.js", "bot/deploy.js", "bot/flip-menu.js"]) {
+    const src = fs.readFileSync(new URL(`../${f}`, import.meta.url), "utf8");
+    assert.doesNotMatch(src, /Lihat posisi/, f);
+  }
+});
+
+test("claim result is one line with one short tx link (last tx of a split claim)", () => {
+  const src = fs.readFileSync(new URL("../bot/positions.js", import.meta.url), "utf8");
+  assert.match(src, /const last = \(res\.txs \|\| \[\]\)\.filter\(Boolean\)\.at\(-1\);/);
+  assert.match(src, /const lines = claimLines\(p, last, sold\);/);
+});
+
+test("claim success shows the claimed amount in both units and one short tx link", () => {
+  const p = { ...P, unclaimed_fees_true_usd: 1.23, unclaimed_fees_sol: 0.0081 };
+  const [head, amt, sold, tx] = pos.claimLines(p, "SIGLAST", { line: "Sold      <b>free → SOL</b>", tx: "SIGSELL" });
+  assert.match(head, /^✅ <b>Claim success<\/b> · /);
+  assert.match(amt, /^Claimed   <b>\$1\.23<\/b> \(0\.0081\d* SOL\)$/);
+  assert.equal(sold, "Sold      <b>free → SOL</b>");
+  assert.equal(tx, 'Tx: <a href="https://solscan.io/tx/SIGLAST">claim</a> · <a href="https://solscan.io/tx/SIGSELL">sell</a>');
+  assert.equal(pos.claimLines(p, "SIGLAST")[3], 'Tx: <a href="https://solscan.io/tx/SIGLAST">claim</a>');
 });

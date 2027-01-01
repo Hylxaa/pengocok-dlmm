@@ -600,7 +600,7 @@ async function onConfirm(msg, _arg, mainMenu) {
       : `Bins: ${res.bin_range.min} → ${res.bin_range.max} (aktif ${res.bin_range.active})`,
     `Harga: ${fmtNum(res.price_range.min, 10)} → ${fmtNum(res.price_range.max, 10)}`,
     txLine(res.txs),
-  ].filter(Boolean).join("\n"), [[{ text: "📊 Lihat posisi", callback_data: `pos:r:${res.position}` }, { text: "📊 Positions", callback_data: "pos" }]]);
+  ].filter(Boolean).join("\n"), [[{ text: "📊 Positions", callback_data: "pos" }]]);
   return mainMenu();
 }
 

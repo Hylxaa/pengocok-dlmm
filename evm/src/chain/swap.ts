@@ -1495,30 +1495,44 @@ export type RecoveredToken = {
 /**
  * After close auto-swap — only swaps amounts from this position, not full balances.
  *
- * GMGN only sells **to native ETH/BNB** (output is always native). It is not used
- * as a direct meme→USDG router.
+ * Route: KyberSwap aggregator (best route over every DEX on the chain), one tx per token,
+ * slippage capped at 3% so a sandwich can't take more. If Kyber has no route, the old path
+ * (GMGN to native / Uniswap) runs as fallback with the same 3% cap.
  *
- * - eth: memes + stables → native via GMGN; WETH/WBNB → local unwrap
- * - usdg (→ primary stable):
- *     meme   → GMGN sell to native → wrap delta → Uniswap WETH→stable
- *     WETH   → Uniswap WETH→stable (no GMGN)
- *     stable → keep
+ * - eth: meme + stable → native; WETH/WBNB → unwrap
+ * - usdg (→ stable): the target is the stable the position was paired with (USDT pool → USDT,
+ *   USDC pool → USDC), else the chain's primary stable. Never a mix:
+ *     target stable → keep · other stable / WETH / meme → target stable
  */
 export async function swapAfterClose(
   chainId: SupportedChainId,
   mode: CloseSwapMode,
   recovered: RecoveredToken[],
-): Promise<{ lines: string[] }> {
+): Promise<{ lines: string[]; sold: string[]; txs: string[]; notes: string[] }> {
   const lines: string[] = [];
+  // Tidy result for the close caption: what was sold ("NEWEDEN → ETH"), one tx per swap,
+  // and only the lines that need attention (failures / manual steps).
+  const sold: string[] = [];
+  const txs: string[] = [];
+  const okLines = new Set<string>();
+  const ok = (line: string, what: string, tx: string) => {
+    lines.push(line);
+    okLines.add(line);
+    sold.push(what);
+    txs.push(tx);
+  };
   const c = CHAINS[chainId];
-  const stable = primaryStable(chainId);
   const wrapped = c.wrapped;
   const nativeSym = c.nativeSymbol;
-  const stableSym = primaryStableSymbol(chainId);
-
+  const { kyberSwap, KYBER_NATIVE, MAX_ZAP_SLIPPAGE_BPS } = await import('./kyber.js');
   const { gmgnSellAmount } = await import('../gmgn/swap.js');
   const { getNativeBalance, wrapNative, getWrappableNative } = await import('./wrap.js');
-  const destLabel = mode === 'usdg' ? stableSym : nativeSym;
+
+  const stableOf = (a: string) =>
+    [c.usdg, c.usdt, c.usdc].some((x) => x && x.toLowerCase() === a.toLowerCase());
+  const target = zapTargetStable(chainId, recovered.map((t) => t.address));
+  const targetSym = target ? ((await getTokenMeta(chainId, target).catch(() => null))?.symbol ?? primaryStableSymbol(chainId)) : null;
+  const destLabel = mode === 'usdg' ? (targetSym ?? 'stable') : nativeSym;
 
   // Merge duplicate tokens (token0/token1 same address edge case)
   const merged = new Map<string, RecoveredToken>();
@@ -1533,50 +1547,40 @@ export async function swapAfterClose(
     }
   }
 
-  /**
-   * Convert a known native wei amount (from this zapout only) into primary stable.
-   * Snapshots WETH balance so we only swap what we wrap — never reserved wallet ETH.
-   */
-  const nativeDeltaToStable = async (
-    nativeWei: bigint,
-    label: string,
-  ): Promise<void> => {
-    if (!stable || nativeWei <= 0n) return;
-    // Leave a tiny dust for gas if this was a full-ish sell
+  /** Old path, used only when Kyber has no route. Same 3% cap. */
+  const fallback = async (addr: Address, use: bigint, sym: string, decimals: number) => {
+    if (mode === 'eth') {
+      const r = await gmgnSellAmount(chainId, addr, use, 'eth', { slippagePct: MAX_ZAP_SLIPPAGE_BPS / 100 });
+      ok(`GMGN ${formatUnits(use, decimals)} ${sym} → ${nativeSym}: ${r.txLink}`, `${sym} → ${nativeSym}`, r.txLink);
+      return;
+    }
+    if (!target) throw new Error('no stable on chain');
+    if (addr.toLowerCase() === wrapped.toLowerCase() || stableOf(addr)) {
+      const r = await swapExactIn(chainId, addr, target, use, MAX_ZAP_SLIPPAGE_BPS);
+      ok(`UNI ${formatUnits(use, decimals)} ${sym} → ${targetSym}: ${r.txLink}`, `${sym} → ${targetSym}`, r.txLink);
+      return;
+    }
+    const natBefore = await getNativeBalance(chainId);
+    const gm = await gmgnSellAmount(chainId, addr, use, 'eth', { slippagePct: MAX_ZAP_SLIPPAGE_BPS / 100 });
+    const natAfter = await getNativeBalance(chainId);
+    let got = natAfter > natBefore ? natAfter - natBefore : gm.amountOutQuoted;
     const wrappable = await getWrappableNative(chainId);
-    const toWrap = nativeWei < wrappable ? nativeWei : wrappable;
-    if (toWrap <= 0n) {
-      lines.push(`${label}: nothing wrappable for ${stableSym} leg`);
+    if (got > wrappable) got = wrappable;
+    if (got <= 0n) {
+      ok(`GMGN ${sym} → ${nativeSym}: ${gm.txLink}`, `${sym} → ${nativeSym}`, gm.txLink);
+      lines.push(`${sym}: dijual ke ${nativeSym}, ${nativeSym}→${targetSym} perlu manual`);
       return;
     }
-    const wBefore = await tokenBalance(chainId, wrapped);
-    const w = await wrapNative(chainId, toWrap);
-    const wAfter = await tokenBalance(chainId, wrapped);
-    const wethUse =
-      wAfter > wBefore
-        ? wAfter - wBefore
-        : toWrap; // fallback if balance read races
-    const spend = wethUse < toWrap ? wethUse : toWrap;
-    if (spend <= 0n) {
-      lines.push(`${label}: wrap ok but no WETH to swap (${txUrl(chainId, w.hash)})`);
-      return;
-    }
-    const r = await swapExactIn(chainId, wrapped, stable, spend, 800);
-    lines.push(
-      `${label}: wrap ${formatUnits(toWrap, 18)} ${nativeSym} → ` +
-        `${stableSym} ${r.txLink}`,
-    );
+    await wrapNative(chainId, got);
+    const r = await swapExactIn(chainId, wrapped, target, got, MAX_ZAP_SLIPPAGE_BPS);
+    ok(`GMGN+UNI ${sym} → ${targetSym}: ${r.txLink}`, `${sym} → ${targetSym}`, r.txLink);
   };
 
   for (const t of merged.values()) {
     const addr = t.address;
     const key = addr.toLowerCase();
     const isWrapped = key === wrapped.toLowerCase();
-    const isStable =
-      (c.usdg && key === c.usdg.toLowerCase()) ||
-      (c.usdt && key === c.usdt.toLowerCase()) ||
-      (c.usdc && key === c.usdc.toLowerCase());
-    const isMeme = !isWrapped && !isStable && !isCoreToken(chainId, addr, t.symbol);
+    const isStable = stableOf(addr);
 
     let bal: bigint;
     try {
@@ -1595,69 +1599,40 @@ export async function swapAfterClose(
     }
 
     try {
-      if (mode === 'eth') {
-        // WETH/WBNB from this position → local unwrap (not a GMGN swap)
-        if (isWrapped) {
-          const { unwrapNative } = await import('./wrap.js');
-          const r = await unwrapNative(chainId, use);
-          lines.push(
-            `unwrapped ${formatUnits(use, 18)} ${d.symbol} → ${nativeSym}: ${txUrl(chainId, r.hash)}`,
-          );
-          continue;
-        }
-        // GMGN only sells to native
-        if (isMeme || isStable) {
-          const meta = await getTokenMeta(chainId, addr);
-          const r = await gmgnSellAmount(chainId, addr, use, 'eth');
-          lines.push(
-            `GMGN ${formatUnits(use, meta.decimals)} ${d.symbol} → ${nativeSym}: ${r.txLink}`,
-          );
-        }
-      } else {
-        // ── Close→stable: GMGN only does meme→ETH; ETH→stable is Uniswap ──
-        if (!stable) {
+      if (mode === 'eth' && isWrapped) {
+        // WETH/WBNB from this position → unwrap (1:1, no swap needed)
+        const { unwrapNative } = await import('./wrap.js');
+        const r = await unwrapNative(chainId, use);
+        ok(
+          `unwrapped ${formatUnits(use, 18)} ${d.symbol} → ${nativeSym}: ${txUrl(chainId, r.hash)}`,
+          `${d.symbol} → ${nativeSym}`,
+          txUrl(chainId, r.hash),
+        );
+        continue;
+      }
+      if (mode === 'usdg') {
+        if (!target) {
           lines.push(`no stable on chain — skip ${d.symbol}`);
           continue;
         }
-        if (isStable) {
-          lines.push(`keep ${d.symbol} (already stable)`);
+        if (key === target.toLowerCase()) {
+          lines.push(`keep ${d.symbol} (already ${targetSym})`);
           continue;
         }
-
-        if (isWrapped) {
-          // Position returned WETH already — no GMGN, direct Uniswap → stable
-          const r = await swapExactIn(chainId, wrapped, stable, use, 800);
-          lines.push(
-            `UNI ${formatUnits(use, 18)} ${d.symbol} → ${stableSym}: ${r.txLink}`,
-          );
-          continue;
-        }
-
-        if (isMeme) {
-          const meta = await getTokenMeta(chainId, addr);
-          // 1) GMGN: meme → native only
-          const natBefore = await getNativeBalance(chainId);
-          const sold = await gmgnSellAmount(chainId, addr, use, 'eth');
-          const natAfter = await getNativeBalance(chainId);
-          // Prefer balance delta (realised out); fall back to quoted amount
-          let ethGot =
-            natAfter > natBefore ? natAfter - natBefore : 0n;
-          if (ethGot <= 0n && sold.amountOutQuoted > 0n) {
-            ethGot = sold.amountOutQuoted;
-          }
-          lines.push(
-            `GMGN ${formatUnits(use, meta.decimals)} ${d.symbol} → ${nativeSym}: ${sold.txLink}`,
-          );
-          // 2) Uniswap: native (from this sell only) → wrap → stable
-          if (ethGot > 0n) {
-            await nativeDeltaToStable(ethGot, d.symbol);
-          } else {
-            lines.push(
-              `${d.symbol}: GMGN sold but could not measure ${nativeSym} delta — ` +
-                `manual ${nativeSym}→${stableSym} may be needed`,
-            );
-          }
-        }
+      }
+      const out = mode === 'eth' ? KYBER_NATIVE : target!;
+      const outSym = mode === 'eth' ? nativeSym : targetSym!;
+      const meta = await getTokenMeta(chainId, addr);
+      try {
+        const r = await kyberSwap(chainId, addr, out, use, MAX_ZAP_SLIPPAGE_BPS);
+        ok(`KYBER ${formatUnits(use, meta.decimals)} ${d.symbol} → ${outSym}: ${r.txLink}`, `${d.symbol} → ${outSym}`, r.txLink);
+      } catch (ke) {
+        const km = ke instanceof Error ? ke.message : String(ke);
+        // A reverted Kyber tx already spent gas and kept the tokens: only route errors fall back.
+        if (/reverted/i.test(km)) throw ke;
+        console.warn('[autoSwap close] kyber no route, fallback:', d.symbol, km.slice(0, 200));
+        if (mode === 'eth' && !isStable && isCoreToken(chainId, addr, t.symbol)) throw ke;
+        await fallback(addr, use, d.symbol, meta.decimals);
       }
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
@@ -1666,7 +1641,19 @@ export async function swapAfterClose(
     }
   }
 
-  return { lines };
+  const notes = lines.filter((l) => !okLines.has(l) && !/^skip dust|^keep |^priced /.test(l));
+  return { lines, sold, txs, notes };
+}
+
+/**
+ * Stable the close→stable zap ends in: the stable the position was paired with
+ * (USDT pool → USDT, USDC pool → USDC, USDG pool → USDG), else the chain's primary stable.
+ */
+export function zapTargetStable(chainId: SupportedChainId, positionTokens: string[]): Address | null {
+  const c = CHAINS[chainId];
+  const stables = [c.usdg, c.usdt, c.usdc].filter((a): a is Address => !!a);
+  const inPair = stables.find((st) => positionTokens.some((t) => t.toLowerCase() === st.toLowerCase()));
+  return inPair ?? primaryStable(chainId);
 }
 
 /** @deprecated use swapAfterClose with recovered amounts */

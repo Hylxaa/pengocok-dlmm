@@ -24,6 +24,18 @@ const escAttr = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;"
 /** HTML link with a short label instead of the full Solscan URL. */
 export const txLink = (sig, label = "tx") => `<a href="${escAttr(solscanTx(sig))}">${escAttr(label)}</a>`;
 /** One HTML line for every tx of an action: "Tx: tx" or "Tx: tx 1 · tx 2 · tx 3". null when none. */
+/**
+ * One tidy tx line for a multi-step action: each step gets ONE short link (its last tx).
+ *   txSteps([["exit", [sig1, sig2]], ["sell", sig3]]) -> "Tx: exit · sell"
+ */
+export function txSteps(steps) {
+  const parts = (steps || [])
+    .map(([label, sigs]) => [label, [].concat(sigs || []).filter(Boolean).at(-1)])
+    .filter(([, sig]) => sig)
+    .map(([label, sig]) => txLink(sig, label));
+  return parts.length ? `Tx: ${parts.join(" · ")}` : null;
+}
+
 export function txLine(sigs) {
   const list = (sigs || []).filter(Boolean);
   if (!list.length) return null;

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { txA, txLineHtml, escHtml, closeCaption } from '../src/bot/txLinks.js';
+import { txA, txLineHtml, txStepsHtml, escHtml, closeCaption } from '../src/bot/txLinks.js';
 import { formatAggregatedResult } from '../src/chain/aggregate.js';
 
 describe('short tx links (EVM result messages)', () => {
@@ -43,5 +43,38 @@ describe('short tx links (EVM result messages)', () => {
     assert(!/Cara|Bukti/.test(c));
     const single = closeCaption({ rungs: 1, tokenId: '42', valueUsd: null, txUrls: [] });
     assert.equal(single, '✅ <b>Posisi ditutup</b> · #42\n────────────');
+  });
+  it('close + zapout is one tidy caption: Sold line and one Tx line (exit · swap)', () => {
+    const c = closeCaption({
+      rungs: 3,
+      tokenId: '9',
+      valueUsd: '$240.00',
+      txUrls: ['https://basescan.org/tx/0xa', 'https://basescan.org/tx/0xb'],
+      sold: ['NEWEDEN → ETH'],
+      swapTxs: ['https://basescan.org/tx/0xs'],
+      notes: [],
+    });
+    const lines = c.split('\n');
+    assert.equal(lines.at(-2), 'Sold      <b>NEWEDEN → ETH</b>');
+    assert.equal(
+      lines.at(-1),
+      'Tx: <a href="https://basescan.org/tx/0xb">exit</a> · <a href="https://basescan.org/tx/0xs">swap</a>',
+    );
+    assert.equal(c.match(/<a /g)!.length, 2);
+    const two = txStepsHtml([['exit', 'u1'], ['swap', 'u2'], ['swap', 'u3']]);
+    assert.equal(two, 'Tx: <a href="u1">exit</a> · <a href="u2">swap 1</a> · <a href="u3">swap 2</a>');
+    const failed = closeCaption({ rungs: 1, tokenId: '1', txUrls: ['u'], notes: ['Swap ke ETH gagal'] });
+    assert.match(failed, /⚠️ Swap ke ETH gagal\nTx: <a href="u">tx<\/a>$/);
+  });
+  it('close mode shows in the title: close only vs Close & Zap → ETH / stable', () => {
+    const only = closeCaption({ rungs: 3, tokenId: '9', txUrls: ['u'], zapTo: null });
+    assert.match(only, /^✅ <b>Ladder ditutup<\/b> · 3 rung\n/);
+    assert.match(only, /Tx: <a href="u">tx<\/a>$/);
+    const eth = closeCaption({ rungs: 3, tokenId: '9', txUrls: ['u'], sold: ['NEWEDEN → ETH'], swapTxs: ['s'], zapTo: 'ETH' });
+    assert.match(eth, /^✅ <b>Close &amp; Zap → ETH<\/b> · 3 rung\n/);
+    const usdc = closeCaption({ rungs: 1, tokenId: '42', txUrls: ['u'], sold: ['NEWEDEN → ETH', 'ETH → USDC'], swapTxs: ['s1', 's2'], zapTo: 'USDC' });
+    assert.match(usdc, /^✅ <b>Close &amp; Zap → USDC<\/b> · #42\n/);
+    assert.match(usdc, /Sold      <b>NEWEDEN → ETH, ETH → USDC<\/b>/);
+    assert.match(usdc, /Tx: <a href="u">exit<\/a> · <a href="s1">swap 1<\/a> · <a href="s2">swap 2<\/a>$/);
   });
 });

@@ -8,7 +8,7 @@ import { getWallet, getConnection, swapToken, normalizeMint, getWalletBalances }
 import { PublicKey } from "@solana/web3.js";
 import { loadPositions, removePosition, addPosition, addHistory, loadSettings, saveSettings } from "../store.js";
 import { getSession, resetSession } from "./session.js";
-import { fmtUsd, shortAddr, txLine, txLink, solscanAccount, strategyLabel } from "./format.js";
+import { fmtUsd, shortAddr, txLine, txLink, txSteps, solscanAccount, strategyLabel } from "./format.js";
 import { strategyChoices, resolveStrategy, chunk, listCustom } from "./custom-strat.js";
 import { log } from "../logger.js";
 import { removeAutoCfg } from "../auto-flip.js";
@@ -320,9 +320,30 @@ async function doClaim(msg, a, sell = false) {
   const res = await (isPro(p) ? claimFeesPro : claimFees)({ position_address: p.position, pool_address: p.pool });
   if (res.dry_run) return sendMessageWithButtons("🧪 DRY RUN — claim tidak dikirim.", [MENU_ROW]);
   if (!res.success) return sendMessageWithButtons(`❌ Claim gagal: ${res.error}`, [MENU_ROW]);
-  const lines = [`✅ Fees <b>${esc(positionName(p))}</b> diklaim.`, txLine(res.txs)];
-  if (sell) lines.push(await sellClaimed(p, mint, before));
-  return sendHtmlWithButtons(lines.filter(Boolean).join("\n"), [[{ text: "📊 Lihat posisi", callback_data: `pos:r:${p.position}` }, { text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
+  // The SDK may split a claim into several txs; one short link (the last one) keeps it tidy.
+  const last = (res.txs || []).filter(Boolean).at(-1);
+  const sold = sell ? await sellClaimed(p, mint, before) : null;
+  const lines = claimLines(p, last, sold);
+  return sendHtmlWithButtons(lines.filter(Boolean).join("\n"), [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
+}
+
+/**
+ * Claim result: how much was claimed (unclaimed fee of the position right before the claim),
+ * in the current unit with the other unit in brackets, plus one short tx link.
+ *   ✅ Claim success · free-SOL
+ *   Claimed   $1.23 (0.0081 SOL)
+ *   Sold      free → SOL          (Claim & Sell only)
+ *   Tx: claim · sell
+ */
+export function claimLines(p, lastTx, sold = null) {
+  const u = unitView(p, currentUnit());
+  const line = typeof sold === "string" ? sold : sold?.line;
+  return [
+    `✅ <b>Claim success</b> · ${esc(positionName(p))}`,
+    `Claimed   <b>${esc(u.fees)}</b> (${esc(u.feesAlt)})`,
+    line || null,
+    txSteps([["claim", lastTx], ["sell", sold?.tx]]),
+  ];
 }
 
 async function sellClaimed(p, mint, before) {
@@ -338,7 +359,7 @@ async function sellClaimed(p, mint, before) {
     }
     if (delta === 0n) return `Fee ${label} 0, gak ada yang dijual.`;
     const r = await swapToken({ input_mint: mint, output_mint: "So11111111111111111111111111111111111111112", amount: 0, amount_raw: delta.toString() });
-    if (r?.success) return `↩️ Fee ${label} → SOL (${txLink(r.tx)})`;
+    if (r?.success) return { line: `Sold      <b>${label} → SOL</b>`, tx: r.tx };
     return `⚠️ Gagal jual fee ${label}: ${esc(r?.error || "unknown")}`;
   } catch (e) {
     log("sell_error", `claim sell ${mint}: ${e.message}`);
@@ -376,8 +397,8 @@ async function confirmExit(msg, a, sell) {
  */
 export async function sellExited(p, mint, before, { readRaw = tokenRaw, swap = swapToken, delayMs = 400 } = {}) {
   const label = esc(p.pair?.split("-")[0] || shortAddr(mint || ""));
-  if (!mint) return [];
-  if (before == null) return [`⚠️ ${label} gak dijual: saldo sebelum exit gagal dibaca. Token ada di wallet.`];
+  if (!mint) return { lines: [] };
+  if (before == null) return { lines: [`⚠️ ${label} gak dijual: saldo sebelum exit gagal dibaca. Token ada di wallet.`] };
   try {
     let delta = 0n;
     // Right after close the RPC node can lag a slot: retry briefly instead of a fixed sleep.
@@ -385,13 +406,14 @@ export async function sellExited(p, mint, before, { readRaw = tokenRaw, swap = s
       delta = claimedDelta(before, await readRaw(mint));
       if (delta === 0n) await new Promise((r) => setTimeout(r, delayMs));
     }
-    if (delta === 0n) return ["Tidak ada token posisi yang perlu dijual."];
+    if (delta === 0n) return { lines: ["Tidak ada token posisi yang perlu dijual."] };
     const r = await swap({ input_mint: mint, output_mint: "So11111111111111111111111111111111111111112", amount: 0, amount_raw: delta.toString() });
-    if (r?.success) return [`↩️ ${label} → SOL (${txLink(r.tx)})`];
-    return [`⚠️ Gagal jual ${label}: ${esc(r?.error || "unknown")}`];
+    // The sell tx goes on the single Tx line of the caption (Tx: exit · sell).
+    if (r?.success) return { lines: [`Sold      <b>${label} → SOL</b>`], tx: r.tx };
+    return { lines: [`⚠️ Gagal jual ${label}: ${esc(r?.error || "unknown")}`] };
   } catch (e) {
     log("sell_error", `exit sell ${mint}: ${e.message}`);
-    return [`⚠️ Gagal jual ${label}: ${esc(e.message)}`];
+    return { lines: [`⚠️ Gagal jual ${label}: ${esc(e.message)}`] };
   }
 }
 
@@ -485,16 +507,16 @@ async function doExit(msg, a, sell) {
   const cardPromise = autoCard
     ? cardData(p, { exit: true, exitLabel: sell ? "EXIT & SELL" : "MANUAL EXIT" }).then(renderPnlCard).catch((e) => { log("card_warn", `PnL card gagal: ${e.message}`); return null; })
     : Promise.resolve(null);
-  let sold = [];
+  let sold = { lines: [] };
   if (sell && res.already_closed) {
-    sold = ["Posisi sudah tertutup sebelumnya, tidak ada token yang dijual."];
+    sold = { lines: ["Posisi sudah tertutup sebelumnya, tidak ada token yang dijual."] };
   } else if (sell) {
     await editHtmlWithButtons("⏳ Posisi ditutup, jual token ke SOL…", msg.messageId, []).catch(() => null);
     sold = await sellExited(p, mint, before);
   }
   const png = await cardPromise;
   getSession().data.posList = null; // list is stale after an exit; other session state stays
-  const text = exitCaption(p, { sell, alreadyClosed: res.already_closed, txs: [...(res.claim_txs || []), ...(res.close_txs || [])], sold });
+  const text = exitCaption(p, { sell, alreadyClosed: res.already_closed, txs: [...(res.claim_txs || []), ...(res.close_txs || [])], sold: sold.lines, sellTx: sold.tx });
   const kb = [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW];
   if (png && (await sendPhotoHtml(png, text, kb))) {
     await deleteMessage(msg.messageId).catch(() => null);
@@ -509,18 +531,18 @@ async function doExit(msg, a, sell) {
  *   ────────────
  *   Nilai     $435.12
  *   PnL       -$0.26 (-0.06%)
- *   Tx: tx
- *   + sell result lines
+ *   Sold      free → SOL
+ *   Tx: exit · sell        (one short link per step)
  */
-export function exitCaption(p, { sell = false, alreadyClosed = false, txs = [], sold = [] } = {}) {
+export function exitCaption(p, { sell = false, alreadyClosed = false, txs = [], sold = [], sellTx = null } = {}) {
   const u = unitView(p, currentUnit());
   return [
     `✅ <b>${sell ? "Exit &amp; Sell selesai" : "Posisi ditutup"}</b> · ${esc(positionName(p))}${alreadyClosed ? " (sudah tertutup on-chain)" : ""}`,
     "────────────",
     `Nilai     <b>${esc(u.value)}</b>`,
     `PnL       <b>${esc(u.pnl)} (${esc(signedPct(u.pct))})</b>`,
-    txLine(txs),
     ...sold,
+    txSteps([["exit", txs], ["sell", sellTx]]),
   ].filter(Boolean).join("\n");
 }
 
@@ -850,7 +872,7 @@ async function doReposition(msg, a) {
       res.side === "y" ? `${esc(quoteSymbol(p))} dipasang lagi di bawah harga.` : "Token dipasang lagi di atas harga.",
       `Posisi baru: <code>${res.position}</code>`,
       txLine([...oldTxs, ...(d.txs || [])]),
-    ].filter(Boolean).join("\n"), [[{ text: "📊 Lihat posisi", callback_data: `pos:r:${res.position}` }, { text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
+    ].filter(Boolean).join("\n"), [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
   } finally {
     repoBusy.delete(a);
   }
