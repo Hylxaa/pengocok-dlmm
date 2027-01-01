@@ -179,3 +179,45 @@ test("auto view: Pro shows Price movement in %, classic keeps Bin movement", () 
   assert.equal(dlmm.rows[2][0].text, "Bin movement · 10");
   for (const b of [...pro.rows.flat(), ...dlmm.rows.flat()]) assert.ok(Buffer.byteLength(b.callback_data) <= 64, b.callback_data);
 });
+
+test("flip re-add: retries a moved price ('insufficient funds'), keeps everything on the first two tries", async () => {
+  const { flipAddAmount, isInsufficientFunds, FLIP_ADD_ATTEMPTS } = await import("../engine/dlmm.js");
+  const amt = 11779300691n; // real 5HpBQSjs withdraw, bin step 80
+  assert.equal(flipAddAmount(amt, 80, 1), amt);
+  assert.equal(flipAddAmount(amt, 80, 2), amt);
+  assert.equal(flipAddAmount(amt, 80, 3), (amt * 9920n) / 10000n, "1 bin step of headroom");
+  assert.equal(flipAddAmount(amt, 80, 4), (amt * 9840n) / 10000n);
+  assert.ok(FLIP_ADD_ATTEMPTS >= 3);
+  const real = new Error("Simulation failed. \nMessage: Transaction simulation failed: Error processing Instruction 6: custom program error: 0x1. \nLogs: \n[\n  \"Program log: Instruction: RebalanceLiquidity\",\n  \"Program log: Instruction: TransferChecked\",\n  \"Program log: Error: insufficient funds\"\n]");
+  assert.equal(isInsufficientFunds(real), true);
+  assert.equal(isInsufficientFunds(new Error("custom program error: 0x1771")), false);
+});
+
+test("🔁 Add ulang: half-done flip shows the button, readd puts it back and turns Auto on again", async () => {
+  const { getResume } = await import("../bot/flip-resume.js");
+  const resume = { kind: "dlmm", side: "token", mint: "M", amount: "11779300691", fromBinId: -370, toBinId: -350 };
+  auto.setAutoCfg(A, { enabled: true, anchors: { token: -500 }, wallet: "W1", pool: "P", name: "2027-SOL", kind: "dlmm", strategy: "bid_ask" });
+  const notes = [];
+  await menu.runAutoFlips({ notify: async (t, rows) => notes.push({ t, rows }), keypairFor: () => ({}), activeBinOf: async () => ({ binId: -520 }),
+    flip: async () => ({ success: false, partial: true, resume, error: "insufficient funds", remove_txs: ["r"], add_txs: [] }) });
+  assert.equal(auto.getAutoCfg(A).enabled, false);
+  assert.equal(notes.at(-1).rows[0][0].text, "🔁 Add ulang");
+  assert.equal(notes.at(-1).rows[0][0].callback_data, `flip:r:${A}`);
+  assert.ok(Buffer.byteLength(`flip:r:${A}`) <= 64);
+  assert.deepEqual(getResume(A).resume, resume, "survives a restart (file)");
+  assert.equal(getResume(A).auto, true);
+  // No resume = no button (old engines / nothing left in wallet).
+  auto.setAutoCfg(A, { enabled: true, anchors: { token: -500 } });
+  await menu.runAutoFlips({ notify: async (t, rows) => notes.push({ t, rows }), keypairFor: () => ({}), activeBinOf: async () => ({ binId: -520 }),
+    flip: async () => ({ success: false, partial: true, error: "x", remove_txs: ["r"], add_txs: [] }) });
+  assert.deepEqual(notes.at(-1).rows, []);
+});
+
+test("flip leftover: price one bin up while the add lands leaves ~1 bin step in the wallet, which is topped up", async () => {
+  const { flipLeftover } = await import("../engine/dlmm.js");
+  // Real PS3 flip QQia5CGj: 253957601226 out, add built at -554 landed at -553 (bin step 100) -> 2514596668 left.
+  assert.equal(flipLeftover({ have: 2514596668n, baseline: 0n, amount: 253957601226n, side: "token" }), 2514596668n);
+  assert.equal(flipLeftover({ have: 174n, baseline: 0n, amount: 253957601226n, side: "token" }), 0n, "dust is not worth a tx");
+  assert.equal(flipLeftover({ have: 5_000_000_000n, baseline: 5_000_000_000n, amount: 1000n, side: "token" }), 0n, "tokens bos already held are never touched");
+  assert.equal(flipLeftover({ have: 1_001_000_000n, baseline: 1_000_000_000n, amount: 9_000_000_000n, side: "sol" }), 0n, "under 0.002 SOL + 0.1% stays");
+});

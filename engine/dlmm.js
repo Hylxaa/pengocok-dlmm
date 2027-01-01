@@ -1,5 +1,6 @@
 // Lean DLMM engine — diangkat dari tools/dlmm.js repo agent, tanpa logika autonomous.
 // Jalur on-chain: deploy (standar & wide-range), claim fees, close, active bin, search pools.
+import { repositionAmount } from "./dlmmPro.js";
 import {
   Connection,
   Keypair,
@@ -503,7 +504,7 @@ export async function deployPosition({
 }
 
 // ─── Search Pools by Query ─────────────────────────────────────
-// One shape for every pool the deploy flow sees.
+// One shape for every pool the deploy flow sees (search results).
 export function mapClassicPool(p) {
   return {
     kind: "dlmm",
@@ -764,7 +765,29 @@ async function sideBalance(conn, owner, plan) {
  * Withdraw 100% from the selected side's bins and re-add the same asset into the
  * same bins with `strategy`. `owner` defaults to the active wallet.
  */
-export async function withdrawAndAdd({ pool_address, position_address, side, strategy, owner }) {
+export const FLIP_ADD_ATTEMPTS = 4;
+
+/** Token program rejected the deposit transfer: the wallet holds less than the add asks for. */
+export function isInsufficientFunds(e) {
+  const t = `${e?.message || ""} ${(e?.logs || e?.transactionLogs || []).join(" ")}`;
+  return /Error: insufficient funds/i.test(t);
+}
+const isRetryableAdd = (e) => {
+  const t = `${e?.message || ""}`;
+  return isInsufficientFunds(e) || /ExceededAmountSlippageTolerance|ExceededBinSlippageTolerance|Blockhash not found|BlockhashNotFound/i.test(t);
+};
+
+/**
+ * Amount for re-add attempt `n`. Attempts 1-2 put back everything that came out (a fresh active
+ * bin usually fixes it). Attempts 3-4 keep back 1 / 2 bin steps (stepBps / 1e4) so a price that
+ * keeps falling still fits the wallet; the small rest stays in the wallet and is reported.
+ */
+export function flipAddAmount(amount, stepBps, attempt) {
+  const keep = BigInt(Math.max(0, Math.min(attempt - 2, 2))) * BigInt(stepBps);
+  return (amount * (10000n - keep)) / 10000n;
+}
+
+export async function withdrawAndAdd({ pool_address, position_address, side, strategy, owner, beforeSend = null }) {
   const { StrategyType } = await getDLMM();
   const strategyType = { spot: StrategyType.Spot, curve: StrategyType.Curve, bid_ask: StrategyType.BidAsk }[strategy];
   if (strategyType === undefined) return { success: false, error: `Strategy tidak valid: ${strategy}` };
@@ -786,6 +809,7 @@ export async function withdrawAndAdd({ pool_address, position_address, side, str
   const positionPubKey = new PublicKey(position_address);
   const removeTxs = [];
   const addTxs = [];
+  let resume = null; // what a failed add left in the wallet, for "🔁 Add ulang"
   try {
     const before = await sideBalance(conn, wallet.publicKey, plan);
     const wpool = await poolOn(conn, pool_address);
@@ -805,30 +829,137 @@ export async function withdrawAndAdd({ pool_address, position_address, side, str
     let amount = after - before;
     if (amount > plan.amountRaw) amount = plan.amountRaw;
     if (amount <= 0n) throw new Error("Saldo hasil withdraw tidak terbaca");
-
-    // The active bin may have moved while withdrawing: keep the re-add on the correct side.
-    poolCache.delete(pool_address);
-    const pool = await poolOn(conn, pool_address);
-    const active = (await pool.getActiveBin()).binId;
-    let lo = plan.fromBinId, hi = plan.toBinId;
-    if (side === "token") lo = Math.max(lo, active + 1);
-    else hi = Math.min(hi, active - 1);
-    if (lo > hi) throw new Error(`Harga bergerak masuk ke range (${active}); aset disimpan di wallet`);
-
-    const add = await pool.addLiquidityByStrategyChunkable({
-      positionPubKey,
-      user: wallet.publicKey,
-      totalXAmount: new BN(side === "token" ? amount.toString() : "0"),
-      totalYAmount: new BN(side === "sol" ? amount.toString() : "0"),
-      strategy: { minBinId: lo, maxBinId: hi, strategyType, singleSidedX: side === "token" },
-      slippage: 10,
-    });
-    for (const tx of Array.isArray(add) ? add : [add]) addTxs.push(await sendAndConfirmTransaction(conn, tx, [wallet]));
-    log("flip", `add ${side} ${strategy} bins ${lo}..${hi}: ${addTxs.join(", ")}`);
-    return { success: true, plan, activeBin: active, range: [lo, hi], amountRaw: amount, remove_txs: removeTxs, add_txs: addTxs };
+    resume = { kind: "dlmm", side, mint: plan.mint, amount: amount.toString(), fromBinId: plan.fromBinId, toBinId: plan.toBinId };
+    const res = await addBackClassic({ conn, wallet, pool_address, positionPubKey, side, strategy, strategyType, amount, fromBinId: plan.fromBinId, toBinId: plan.toBinId, addTxs, beforeSend, baseline: before, mint: plan.mint });
+    return { success: true, plan, activeBin: res.active, range: [res.lo, res.hi], amountRaw: res.use, remove_txs: removeTxs, add_txs: addTxs };
   } catch (e) {
     log("flip_error", e.message);
-    return { success: false, error: e.message, partial: removeTxs.length > 0 && addTxs.length === 0, remove_txs: removeTxs, add_txs: addTxs, plan };
+    const partial = removeTxs.length > 0 && addTxs.length === 0;
+    return { success: false, error: e.message, partial, resume: partial ? resume : null, remove_txs: removeTxs, add_txs: addTxs, plan };
+  }
+}
+
+/**
+ * Add step of a classic flip, shared by the flip and by "🔁 Add ulang" after a failed add.
+ */
+async function addBackClassic({ conn, wallet, pool_address, positionPubKey, side, strategy, strategyType, amount, fromBinId, toBinId, addTxs, beforeSend = null, baseline = null, mint = null }) {
+  {
+    // The add's per-bin amounts are fixed relative to the active bin read when it is built. If
+    // the price moves before it lands (live pump token), the program spreads the same shape from
+    // the new active bin and needs ~1 bin step more per bin moved; the wallet then lacks it and
+    // the token transfer fails "insufficient funds" (real case 5HpBQSjs, bin step 80 = ~0.8%/bin).
+    // So: rebuild on a fresh active bin and retry, giving up a little more headroom each time.
+    const stepBps = BigInt(Math.max(1, Number((await poolOn(conn, pool_address)).lbPair.binStep)));
+    let res = null;
+    for (let attempt = 1; ; attempt++) {
+      poolCache.delete(pool_address);
+      const pool = await poolOn(conn, pool_address);
+      const active = (await pool.getActiveBin()).binId;
+      let lo = fromBinId, hi = toBinId;
+      if (side === "token") lo = Math.max(lo, active + 1);
+      else hi = Math.min(hi, active - 1);
+      if (lo > hi) throw new Error(`Harga bergerak masuk ke range (${active}); aset disimpan di wallet`);
+      const use = flipAddAmount(amount, stepBps, attempt);
+      try {
+        const add = await pool.addLiquidityByStrategyChunkable({
+          positionPubKey,
+          user: wallet.publicKey,
+          totalXAmount: new BN(side === "token" ? use.toString() : "0"),
+          totalYAmount: new BN(side === "sol" ? use.toString() : "0"),
+          strategy: { minBinId: lo, maxBinId: hi, strategyType, singleSidedX: side === "token" },
+          slippage: 10,
+        });
+        const list = Array.isArray(add) ? add : [add];
+        for (const [i, tx] of list.entries()) {
+          if (i === 0 && beforeSend) await beforeSend(attempt);
+          addTxs.push(await sendAndConfirmTransaction(conn, tx, [wallet]));
+        }
+        res = { active, lo, hi, use };
+        break;
+      } catch (e) {
+        // Nothing landed yet and the failure is a moved price / stale quote: rebuild and retry.
+        if (addTxs.length || attempt >= FLIP_ADD_ATTEMPTS || !isRetryableAdd(e)) throw e;
+        log("flip", `add retry ${attempt}/${FLIP_ADD_ATTEMPTS - 1}: ${isInsufficientFunds(e) ? "price moved (insufficient funds)" : "price moved / stale quote"}`);
+        await new Promise((r) => setTimeout(r, 300));
+      }
+    }
+    log("flip", `add ${side} ${strategy} bins ${res.lo}..${res.hi}: ${addTxs.join(", ")}`);
+    // The program spreads the shape from the active bin it sees when the tx lands. Price one bin
+    // UP (token side) / DOWN (SOL side) since the build = ~1 bin step of the asset is not taken
+    // and stays in the wallet (real case QQia5CGj: built at -554, landed at -553, 1% = 2514596668
+    // PS3 left; the close then sold only what the close returned). Put that rest back too.
+    if (baseline != null) await topUpLeftover({ conn, wallet, pool_address, positionPubKey, side, strategy, strategyType, amount, fromBinId, toBinId, addTxs, baseline, mint, res });
+    return res;
+  }
+}
+
+/** Rest of a flip still in the wallet: worth another add above this (0.1% of the flip, and on SOL > 0.002 SOL). */
+export function flipLeftover({ have, baseline, amount, side }) {
+  const left = have - baseline;
+  if (left <= 0n) return 0n;
+  const min = amount / 1000n + (side === "sol" ? 2_000_000n : 0n);
+  return left > min ? left : 0n;
+}
+
+async function topUpLeftover({ conn, wallet, pool_address, positionPubKey, side, strategy, strategyType, amount, fromBinId, toBinId, addTxs, baseline, mint, res }) {
+  for (let round = 1; round <= 2; round++) {
+    try {
+      const have = await sideBalance(conn, wallet.publicKey, { side, mint });
+      // SOL side: leave ~0.01 SOL of the rest for the top-up tx fee.
+      const left = flipLeftover({ have, baseline, amount, side }) - (side === "sol" ? 10_000_000n : 0n);
+      if (left <= 0n) return;
+      poolCache.delete(pool_address);
+      const pool = await poolOn(conn, pool_address);
+      const active = (await pool.getActiveBin()).binId;
+      let lo = fromBinId, hi = toBinId;
+      if (side === "token") lo = Math.max(lo, active + 1);
+      else hi = Math.min(hi, active - 1);
+      if (lo > hi) return;
+      const add = await pool.addLiquidityByStrategyChunkable({
+        positionPubKey, user: wallet.publicKey,
+        totalXAmount: new BN(side === "token" ? left.toString() : "0"),
+        totalYAmount: new BN(side === "sol" ? left.toString() : "0"),
+        strategy: { minBinId: lo, maxBinId: hi, strategyType, singleSidedX: side === "token" },
+        slippage: 10,
+      });
+      const sigs = [];
+      for (const tx of Array.isArray(add) ? add : [add]) sigs.push(await sendAndConfirmTransaction(conn, tx, [wallet]));
+      addTxs.push(...sigs);
+      res.use = (res.use ?? 0n) + left;
+      log("flip", `top-up leftover ${left} ${side} bins ${lo}..${hi}: ${sigs.join(", ")}`);
+    } catch (e) {
+      // The flip itself landed; a failed top-up only leaves that small rest in the wallet.
+      log("flip_warn", `top-up leftover: ${e.message.split("\n")[0]}`);
+      return;
+    }
+  }
+}
+
+/**
+ * "🔁 Add ulang": put back what a failed flip left in the wallet (no withdraw). Uses the amount
+ * recorded at the failure, capped by what the wallet holds now (bos may have sold some), and
+ * keeps ~0.02 SOL free on the SOL side for fees.
+ */
+export async function readdClassic({ pool_address, position_address, strategy, resume, owner }) {
+  const { StrategyType } = await getDLMM();
+  const strategyType = { spot: StrategyType.Spot, curve: StrategyType.Curve, bid_ask: StrategyType.BidAsk }[strategy];
+  if (strategyType === undefined) return { success: false, error: `Strategy tidak valid: ${strategy}` };
+  if (process.env.DRY_RUN === "true") return { success: true, dry_run: true, plan: { binIds: [] } };
+  const wallet = owner || getWallet();
+  const conn = getPinnedConnection();
+  const addTxs = [];
+  try {
+    const side = resume.side;
+    const have = await sideBalance(conn, wallet.publicKey, { side, mint: resume.mint });
+    const free = side === "sol" ? have - 20_000_000n : have;
+    let amount = BigInt(resume.amount);
+    if (amount > free) amount = free;
+    if (amount <= 0n) throw new Error(`${side === "token" ? "Token" : "SOL"} hasil withdraw sudah tidak ada di wallet`);
+    const res = await addBackClassic({ conn, wallet, pool_address, positionPubKey: new PublicKey(position_address), side, strategy, strategyType, amount, fromBinId: resume.fromBinId, toBinId: resume.toBinId, addTxs, baseline: have - amount, mint: resume.mint });
+    return { success: true, readd: true, plan: { binIds: [] }, activeBin: res.active, range: [res.lo, res.hi], amountRaw: res.use, remove_txs: [], add_txs: addTxs };
+  } catch (e) {
+    log("flip_error", `readd: ${e.message}`);
+    return { success: false, error: e.message, partial: addTxs.length === 0, resume, remove_txs: [], add_txs: addTxs, position_missing: /not found|Account does not exist|discriminator/i.test(e.message) };
   }
 }
 
@@ -849,7 +980,7 @@ export function classicRepositionBins({ active, bins, side }) {
  * came out, same bin count and strategy, on the side the price left it on. One pinned
  * connection with a slot floor, so the reopen reads the balance after the close.
  */
-export async function repositionClassic({ position_address, pool_address, strategy, pool_name, bins: binsOverride }) {
+export async function repositionClassic({ position_address, pool_address, strategy, pool_name, bins: binsOverride, amount_raw: wantRaw = null, amount_pct: pct = null }) {
   const { StrategyType } = await getDLMM();
   const strat = { spot: "spot", curve: "curve", bid_ask: "bid_ask" }[strategy] || "spot";
   const strategyType = { spot: StrategyType.Spot, curve: StrategyType.Curve, bid_ask: StrategyType.BidAsk }[strat];
@@ -873,7 +1004,8 @@ export async function repositionClassic({ position_address, pool_address, strate
   // Quote = token Y (SOL, USDC, ...). Native SOL is measured in lamports; any other quote by its token balance.
   const mintY = pool.lbPair.tokenYMint;
   const quoteSol = mintY.toString() === "So11111111111111111111111111111111111111112";
-  const plan = { kind: "dlmm", side, bins, strategy: strat, old_range: [lower, upper], quote_sol: quoteSol };
+  const want = wantRaw == null ? null : BigInt(wantRaw);
+  const plan = { kind: "dlmm", side, bins, strategy: strat, old_range: [lower, upper], quote_sol: quoteSol, amount_raw: want, amount_pct: pct };
   if (process.env.DRY_RUN === "true") return { success: true, dry_run: true, plan };
 
   const wallet = getWallet();
@@ -892,11 +1024,15 @@ export async function repositionClassic({ position_address, pool_address, strate
   }
   const close = await closePosition({ position_address, pool_address, conn });
   if (!close.success) return { success: false, error: `Exit gagal: ${close.error}`, plan };
-  let amount = (await readSide()) - before;
-  if (side === "y" && quoteSol) {
-    const free = (await lamports()) - 100_000_000n; // keep ~0.1 SOL for position + bin rent and fees
-    if (amount > free) amount = free;
+  const nowSide = await readSide();
+  const got = nowSide - before;
+  // Free to spend: SOL keeps ~0.1 for position + bin rent and fees; tokens may use the whole balance.
+  const free = side === "y" && quoteSol ? (await lamports()) - 100_000_000n : nowSide;
+  const pick = repositionAmount({ got, want, free, pct, fmt: (v) => (side === "y" && quoteSol ? `${Number(v) / 1e9} SOL` : String(v)) });
+  if (pick.error) {
+    return { success: false, partial: true, error: `Posisi lama sudah ditutup, tapi ${pick.error}. Aset ada di wallet.`, close_txs: close.txs, plan };
   }
+  const amount = pick.amount;
   if (amount <= 0n) {
     return { success: false, partial: true, error: "Posisi lama sudah ditutup, tapi saldo hasil exit tidak terbaca. Aset ada di wallet.", close_txs: close.txs, plan };
   }

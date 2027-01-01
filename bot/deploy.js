@@ -183,7 +183,8 @@ export function stepBps(pool) {
 }
 
 async function onPoolBack(msg) {
-  const pools = getSession().data.pools || [];
+  const d = getSession().data;
+  const pools = d.pools || [];
   if (!pools.length) return askMint(msg);
   const classic = pools.filter((p) => p.kind !== "pro"), pro = pools.filter((p) => p.kind === "pro");
   if (msg?.messageId) await deleteMessage(msg.messageId).catch(() => null);
@@ -240,7 +241,21 @@ export function panelHtml(d, settings) {
     `🎯 Strategi · <b>${esc(strategyLabel(d.strategy))}</b>`,
     `💰 Amount · <b>${d.amount_sol} SOL</b>`,
     `📐 Range · <b>${esc(rangeText(d.range, step))}</b> (di bawah harga)`,
+    ...balanceLines(d, pro),
   ].join("\n");
+}
+
+/** SOL needed for a deploy: amount + gas reserve (+ Pro NFT / tick array rent, refunded on exit). */
+export const deployNeed = (d, pro = d?.pool?.kind === "pro") => Number(d.amount_sol) + Number(config.management.gasReserve || 0) + (pro ? 0.03 : 0);
+
+/** Wallet line of the deploy panel. `d.balance` = { sol } from the last balance read, or missing. */
+function balanceLines(d, pro) {
+  const b = d.balance;
+  if (!b || !Number.isFinite(b.sol)) return ["────────────────────────", "👛 Balance · <i>gagal dibaca</i>"];
+  const need = deployNeed(d, pro);
+  const lines = ["────────────────────────", `👛 Balance · <b>${fmtNum(b.sol, 4)} SOL</b>`];
+  if (b.sol < need) lines.push(`⚠️ Kurang <b>${fmtNum(need - b.sol, 4)} SOL</b> buat amount ini (butuh ${fmtNum(need, 4)} termasuk gas${pro ? " + sewa posisi" : ""})`);
+  return lines;
 }
 
 /** One range row: each preset shows % and the bins it means for this pool, plus one custom button. */
@@ -319,6 +334,13 @@ async function showPanel(msg) {
   s.step = "dep_panel";
   s.awaitingText = null;
   const st = loadSettings();
+  // Balance comes from the 30 s wallet cache; a slow or failed read never blocks the panel.
+  const bal = await Promise.race([
+    getWalletBalances({}).catch(() => null),
+    new Promise((r) => setTimeout(() => r(null), 2500)),
+  ]);
+  if (bal && !bal.error && Number.isFinite(bal.sol)) s.data.balance = { sol: bal.sol };
+  else if (!s.data.balance) s.data.balance = null;
   const res = await replaceScreen(msg, panelHtml(s.data, st), panelButtons(s.data, st), { html: true });
   const id = res?.result?.message_id;
   if (id) s.data.panelId = id;

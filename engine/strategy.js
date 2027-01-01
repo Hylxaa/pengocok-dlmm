@@ -160,10 +160,82 @@ async function classicFromChain(position) {
   return opening.length ? strategyFromOpening(opening) : null;
 }
 
-/** Strategy for a position snapshot `p` (uses the bot's own record first). Never throws. */
-export async function detectStrategy(p) {
+// ─── Pro: match the position against bos's own custom shapes ──────────────────────
+// A web custom strategy (e.g. "sea") is just stacked ranges on chain, so the shape classifier
+// above can only call it Spot/Curve/Bid-Ask/Wave. Compare the position's real depth per column
+// with every saved custom AND every built-in rendered on the same range; a custom only wins when
+// it explains the position strictly better than all built-ins (ties stay built-in).
+const CELLS = 16, MAX_H = 8;
+
+/** Depth per tick column, near price first, scaled 0..8. side "y" = below price, "x" = above. */
+export function proColumns(p) {
+  const sp = Number(p.tick_spacing), lo = Number(p.lower_tick), hi = Number(p.upper_tick);
+  const ranges = (p.tick_ranges || []).map((r) => ({ lower: Number(r.lower), upper: Number(r.upper), l: Number(r.liquidity) })).filter((r) => r.l > 0);
+  if (!(sp > 0) || !(hi > lo) || !ranges.length) return null;
+  const cur = Number(p.active_tick);
+  const side = hi <= Math.floor(cur / sp) * sp ? "y" : lo > cur ? "x" : null;
+  if (!side) return null; // in range: both sides mixed, no single drawing to compare
+  const depth = [];
+  for (let t = lo; t < hi; t += sp) depth.push(ranges.filter((r) => r.lower <= t && r.upper >= t + sp).reduce((a, r) => a + r.l, 0));
+  if (side === "y") depth.reverse();
+  return { side, depth, sp, lo, hi, cur };
+}
+
+/** n column depths (near first) -> 16 cells 0..8 like the editor. */
+export function toCells(depth) {
+  const top = Math.max(...depth);
+  if (!(top > 0)) return null;
+  const n = depth.length;
+  return Array.from({ length: CELLS }, (_, i) => Math.round((depth[Math.min(n - 1, Math.floor(((i + 0.5) * n) / CELLS))] / top) * MAX_H));
+}
+
+const cellError = (a, b) => {
+  let sum = 0, max = 0;
+  for (let i = 0; i < CELLS; i++) { const d = Math.abs(a[i] - b[i]); sum += d; if (d > max) max = d; }
+  return { sum, max };
+};
+
+/** Custom key whose drawing (on the deposited side) matches the position, or null. */
+export async function matchCustomShape(p, customs) {
+  if (p.kind !== "pro" || !customs?.length) return null;
+  const c = proColumns(p);
+  if (!c) return null;
+  const cells = toCells(c.depth);
+  if (!cells) return null;
+  const { parseShape } = await import("./mix.js");
+  const { meteoraProLayers } = await import("./dlmmPro.js");
+  const sqrtAt = (t) => 1.0001 ** (t / 2);
+  const pool = { tickCurrentId: c.cur, tickSpacing: c.sp, sqrtPrice: sqrtAt(c.cur) };
+  let bestBuiltin = Infinity;
+  for (const st of ["spot", "curve", "bid_ask", "wave"]) {
+    try {
+      const L = meteoraProLayers({ strategy: st, pool, lower: c.lo, upper: c.hi, sqrtAt, side: c.side });
+      const q = proColumns({ ...p, tick_ranges: L.map((r) => ({ lower: r.tickLowerId, upper: r.tickUpperId, liquidity: String(Math.round(1e6 * Number(r.weight || 1))) })) });
+      const bc = q && toCells(q.depth);
+      if (bc) bestBuiltin = Math.min(bestBuiltin, cellError(cells, bc).sum);
+    } catch { /* built-in cannot render this range: ignore */ }
+  }
+  let best = null;
+  for (const cs of customs) {
+    const shape = parseShape(cs.key);
+    if (!shape) continue;
+    const e = cellError(cells, c.side === "y" ? shape.sol : shape.token);
+    if (e.max <= 1 && e.sum < bestBuiltin && (!best || e.sum < best.sum)) best = { key: cs.key, sum: e.sum };
+  }
+  return best?.key ?? null;
+}
+
+/**
+ * Strategy for a position snapshot `p` (uses the bot's own record first). Never throws.
+ * `customs` = bos's saved custom shapes ([{ key }]) so a position opened with one of them on
+ * Meteora web is recognised as that custom instead of the nearest built-in.
+ */
+export async function detectStrategy(p, { customs = [] } = {}) {
   if (p.strategy) return p.strategy;
-  if (p.kind === "pro") return strategyFromShape(p.tick_ranges, p.active_tick);
+  if (p.kind === "pro") {
+    const custom = await matchCustomShape(p, customs).catch(() => null);
+    return custom || strategyFromShape(p.tick_ranges, p.active_tick);
+  }
   const cache = readCache();
   if (cache[p.position]) return cache[p.position];
   try {

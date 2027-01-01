@@ -44,11 +44,11 @@ globalThis.fetch = async (input, options) => {
       assert(kb.length >= 2, "reply keyboard installed on startup and /start");
       assert.deepEqual(kb[0].keyboard, [[{ text: "🏠 Home" }, { text: "📊 Positions" }]]);
       assert.equal(kb[0].is_persistent, true);
-      assert(sent.filter(x => /Manual DLMM Bot — pilih aksi/.test(x)).length >= 2, "🏠 Home opens the main menu");
+      assert(sent.filter(x => /Pulse LP · ◎ Solana — pilih aksi/.test(x)).length >= 2, "🏠 Home opens the main menu");
       assert(sent.some(x => /🌐 <b>RPC<\\/b> · 0\\/10 saved/.test(x)));
       assert(sent.some(x => /RPC good\\.example\\/••• ditambah ke rotasi/.test(x)));
       assert(!sent.some(x => /secretkey|leak/.test(x)), "RPC key must never be echoed");
-      assert(sent.some(x => /Manual DLMM Bot/.test(x)));
+      assert(sent.some(x => /Pulse LP/.test(x)));
       assert(sent.some(x => /Amount presets/.test(x)));
       assert.equal(sent.filter(x => /Wallet belum diimpor/.test(x)).length, 7);
       assert(sent.some(x => /👛 <b>Wallet<\\/b> · 0 saved/.test(x)));
@@ -76,7 +76,7 @@ test("bot runs walletless, blocks wallet actions, and imports a wallet from the 
   try {
     const child = spawnSync(process.execPath, ["--input-type=module", "-e", harness], {
       cwd, encoding: "utf8", timeout: 8000,
-      env: { ...process.env, STORE_DIR: cwd, TELEGRAM_BOT_TOKEN: "123:test", TELEGRAM_CHAT_ID: "123",
+      env: { ...process.env, STORE_DIR: cwd, TELEGRAM_BOT_TOKEN: "123:test", TELEGRAM_CHAT_ID: "123", EVM: "off",
         TELEGRAM_ALLOWED_USER_IDS: "123", WALLET_PRIVATE_KEY: "", RPC_URL: "https://example.invalid", DRY_RUN: "true" },
     });
     assert.equal(child.status, 0, child.stderr || child.stdout || child.error?.message);

@@ -80,5 +80,3 @@ test("pool table: one row per pool, fee mode in the header or Q per row, columns
   for (const l of rows) assert.ok([...l].length <= 42, `row fits a phone: ${l}`);
   assert.ok(!/\d%\$/.test(mixed), "fee and TVL never glued together");
 });
-
-

@@ -3,8 +3,10 @@ import { log } from "./logger.js";
 import {
   startPolling, sendMessage, sendMessageWithButtons,
   editMessageWithButtons, answerCallbackQuery, deleteMessage,
-  sendHtmlWithReplyKeyboard, HOME_LABEL, POSITIONS_LABEL,
+  sendHtmlWithReplyKeyboard, HOME_LABEL, POSITIONS_LABEL, setPreRoute,
 } from "./telegram.js";
+import { hubEnabled, routeUpdate, getMode, setMode, forwardToEvm, setEvmEngine, HUB_BUTTONS, HUB_TEXT, replyKeyboard } from "./bot/hub.js";
+import { startEvmEngine } from "./pulse-evm.js";
 import { getSession, resetSession } from "./bot/session.js";
 import { getWalletBalances } from "./engine/wallet.js";
 import { checkOutOfRange } from "./bot/range-alert.js";
@@ -38,18 +40,88 @@ const MENU_BUTTONS = [
   [{ text: "👛 Wallet", callback_data: "wal" }, { text: "🌐 RPC", callback_data: "rpc" }],
   [{ text: "⚙️ Settings", callback_data: "set" }],
 ];
+// Pulse LP: one bot for Solana + EVM. The Solana menu gets a way to the EVM engine.
+const menuButtons = () => (hubEnabled() ? [...MENU_BUTTONS, [{ text: "🔀 Switch ke ⟠ EVM", callback_data: "hub:tog" }]] : MENU_BUTTONS);
 
 // Shows the persistent 🏠 Home / 📊 Positions keyboard under the chat input.
 async function installReplyKeyboard(text = "⌨️ Shortcut 🏠 Home dan 📊 Positions aktif di bawah kolom chat.") {
-  return sendHtmlWithReplyKeyboard(text);
+  return hubEnabled() ? sendHtmlWithReplyKeyboard(text, replyKeyboard(getMode())) : sendHtmlWithReplyKeyboard(text);
 }
 
 export async function mainMenu(messageId = null) {
   resetSession();
-  const text = "Manual DLMM Bot — pilih aksi:";
-  if (messageId) return editMessageWithButtons(text, messageId, MENU_BUTTONS);
-  return sendMessageWithButtons(text, MENU_BUTTONS);
+  const text = "⚡ Pulse LP · ◎ Solana — pilih aksi:";
+  if (messageId) return editMessageWithButtons(text, messageId, menuButtons());
+  return sendMessageWithButtons(text, menuButtons());
 }
+
+// ─── Hub routing (Solana ⇄ EVM) ──────────────────────────────────
+async function showPicker(messageId = null) {
+  resetSession();
+  if (messageId) return editMessageWithButtons(HUB_TEXT, messageId, HUB_BUTTONS);
+  return sendMessageWithButtons(HUB_TEXT, HUB_BUTTONS);
+}
+
+// Slash commands of the Solana menu, mapped to the EVM bot's names.
+const EVM_COMMANDS = { "/positions": "/list", "/deploy": "/add", "/balance": "/wallet" };
+let evmLane = Promise.resolve();
+
+function forwardEvm(update) {
+  const text = update.message?.text;
+  const cmd = text?.trim().split(/\s+/)[0].toLowerCase();
+  if (cmd && EVM_COMMANDS[cmd]) update = { ...update, message: { ...update.message, text: EVM_COMMANDS[cmd] } };
+  evmLane = evmLane.then(() => forwardToEvm(update)).catch(async (e) => {
+    log("hub_error", `forward: ${e.message}`);
+    const cq = update.callback_query;
+    if (cq) await answerCallbackQuery(cq.id, "⚠️ EVM engine lagi off").catch(() => null);
+    else await sendMessage("⚠️ EVM engine lagi off, cek log bot.").catch(() => null);
+  });
+}
+
+// Chain switch, from the keyboard toggle or the menu button. The keyboard label can only be
+// changed by a new message, so a short "Chain: X" notice carries the new keyboard; the previous
+// notice and the tap itself are deleted so the chat does not fill up.
+let lastSwitchNotice = null;
+async function switchChain(update, evm) {
+  const cq = update.callback_query;
+  if (cq) {
+    await answerCallbackQuery(cq.id, evm ? "⟠ Chain: EVM" : "◎ Chain: Solana").catch(() => null);
+    await deleteMessage(cq.message?.message_id).catch(() => null);
+  } else {
+    await deleteMessage(update.message?.message_id).catch(() => null);
+  }
+  if (lastSwitchNotice) await deleteMessage(lastSwitchNotice).catch(() => null);
+  const sent = await installReplyKeyboard(evm ? "⟠ Chain: <b>EVM</b>" : "◎ Chain: <b>Solana</b>");
+  lastSwitchNotice = sent?.result?.message_id ?? null;
+  if (!evm) return mainMenu();
+  const base = cq ? { chat: cq.message.chat, from: cq.from, message_id: cq.message.message_id } : update.message;
+  forwardEvm({ update_id: update.update_id, message: { ...base, date: Math.floor(Date.now() / 1000), text: "/evm", entities: [{ type: "bot_command", offset: 0, length: 4 }] } });
+}
+
+setPreRoute((update) => {
+  if (!hubEnabled()) return false;
+  const r = routeUpdate(update, getMode());
+  if (r.mode) setMode(r.mode);
+  const cq = update.callback_query;
+  if (r.to === "evm") { forwardEvm(r.update); return true; }
+  if (r.to === "toggle") {
+    switchChain(update, r.mode === "evm").catch((e) => log("hub_error", `toggle: ${e.message}`));
+    return true;
+  }
+  if (r.to === "picker") {
+    if (cq) answerCallbackQuery(cq.id).catch(() => null);
+    (r.keyboard ? installReplyKeyboard() : Promise.resolve())
+      .then(() => showPicker(r.edit ? cq?.message?.message_id : null))
+      .catch((e) => log("hub_error", `picker: ${e.message}`));
+    return true;
+  }
+  if (r.menu) {
+    if (cq) answerCallbackQuery(cq.id).catch(() => null);
+    mainMenu(cq?.message?.message_id ?? null).catch((e) => log("hub_error", `menu: ${e.message}`));
+    return true;
+  }
+  return false;
+});
 
 async function showBalance(messageId = null) {
   const b = await getWalletBalances({});
@@ -73,7 +145,10 @@ async function showBalance(messageId = null) {
 // ─── Router ──────────────────────────────────────────────────────
 // Flow modules (deploy/positions/settings) mendaftarkan handler di kedua registry ini.
 export const commandHandlers = {
-  "/start": async () => { await installReplyKeyboard(); return mainMenu(); },
+  "/start": async () => {
+    await installReplyKeyboard();
+    return mainMenu();
+  },
   "/menu": () => mainMenu(),
   "/balance": () => showBalance(),
   "/cancel": async () => { resetSession(); await sendMessage("Dibatalkan."); return mainMenu(); },
@@ -175,8 +250,15 @@ const ALERT_INTERVAL_MS = 120_000;
 setInterval(() => { if (walletConfigured()) checkOutOfRange().catch(() => null); }, ALERT_INTERVAL_MS);
 
 // ─── Start ───────────────────────────────────────────────────────
-log("bot", "Manual DLMM bot starting…");
+log("bot", "Pulse LP starting…");
+// EVM engine runs inside this process (evm/). If it fails to start, Solana keeps working.
+try {
+  const evm = await startEvmEngine();
+  if (evm) setEvmEngine(evm);
+} catch (e) {
+  log("evm_error", `EVM engine off: ${e.message}`);
+}
 startPolling(onMessage);
 startAutoFlipLoop();
 startCloseWatch();
-await installReplyKeyboard("🤖 Manual DLMM bot online. Tap 🏠 Home atau 📊 Positions di bawah.");
+await installReplyKeyboard("⚡ Pulse LP online. Tap 🏠 Home atau 📊 Positions di bawah.");

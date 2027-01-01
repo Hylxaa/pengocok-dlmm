@@ -290,3 +290,17 @@ test("a tx that landed with ExceededSlippage is a clean failure: re-quoted, neve
   assert.equal(isLandedFailure(new Error("Signature 5x has expired: block height exceeded.")), false);
   assert.equal(isPriceMoved(new Error('{"Custom":60190}')), false);
 });
+
+test("deploy panel shows the wallet balance and warns when it does not cover the amount", () => {
+  const base = { pool, strategy: "spot", amount_sol: 5, range: { type: "pct", pct: 50, up: 0 } };
+  const ok = d.panelHtml({ ...base, balance: { sol: 12.3456789 } }, settings);
+  assert.match(ok, /👛 Balance · <b>12\.3457 SOL<\/b>/);
+  assert.doesNotMatch(ok, /Kurang/);
+  const low = d.panelHtml({ ...base, balance: { sol: 4.2 } }, settings);
+  assert.match(low, /👛 Balance · <b>4\.2 SOL<\/b>/);
+  const need = d.deployNeed(base);
+  assert.ok(need > 5);
+  assert.match(low, new RegExp(`Kurang <b>${String(Number((need - 4.2).toFixed(4)))} SOL</b>`));
+  const none = d.panelHtml({ ...base, balance: null }, settings);
+  assert.match(none, /Balance · <i>gagal dibaca<\/i>/);
+});

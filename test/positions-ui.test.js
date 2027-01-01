@@ -196,3 +196,33 @@ test("reposition on a USDC pool: the confirm text names the real quote token", a
   assert.equal(s.side, "y");
   assert.match(s.text, /isinya USDC/);
 });
+
+test("reposition amount: engine picks everything / exact / % and refuses more than the wallet holds", async () => {
+  const { repositionAmount } = await import("../engine/dlmmPro.js");
+  const SOL = 1_000_000_000n;
+  assert.deepEqual(repositionAmount({ got: 5n * SOL, want: null, free: 9n * SOL }), { amount: 5n * SOL }, "default = what came out");
+  assert.deepEqual(repositionAmount({ got: 5n * SOL, want: 2n * SOL, free: 9n * SOL }), { amount: 2n * SOL }, "less: rest stays in wallet");
+  assert.deepEqual(repositionAmount({ got: 5n * SOL, want: 8n * SOL, free: 9n * SOL }), { amount: 8n * SOL }, "more: topped up from wallet");
+  assert.ok(repositionAmount({ got: 5n * SOL, want: 10n * SOL, free: 9n * SOL }).error);
+  assert.deepEqual(repositionAmount({ got: 1000n, want: null, free: 5000n, pct: 50 }), { amount: 500n });
+  assert.ok(repositionAmount({ got: 1000n, want: null, free: 5000n, pct: 0 }).error);
+});
+
+test("reposition amount: UI checks the wallet before closing, buttons fit Telegram", async () => {
+  const pos = await import("../bot/positions.js");
+  const sol = { pool_name: "2027-SOL" }, usdc = { pool_name: "RUSH-USDC" };
+  assert.equal(pos.repoSolSide(sol, "y"), true);
+  assert.equal(pos.repoSolSide(sol, "x"), false, "token side: % only");
+  assert.equal(pos.repoSolSide(usdc, "y"), false, "USDC side: % only");
+  assert.equal(pos.repoAmountError({ sol: 8 }, { estSol: 5, walletSol: 3.2 }), null, "5 from position + 3.2 wallet - 0.1 reserve covers 8");
+  assert.match(pos.repoAmountError({ sol: 8 }, { estSol: 5, walletSol: 2 }), /Saldo kurang. Maks ≈ 6\.9 SOL/);
+  assert.equal(pos.repoAmountError(null, { estSol: 5, walletSol: NaN }), null, "Semua never needs the wallet read");
+  assert.match(pos.repoAmountLabel(null, sol, "y", 9.8437), /Semua · ≈ 9\.8437 SOL/);
+  assert.equal(pos.repoAmountLabel({ pct: 50 }, usdc, "y", 0), "50% USDC hasil posisi lama");
+  const A = "9".repeat(44);
+  for (const rows of [pos.repoAmountRows(A, { amount: null }, true), pos.repoAmountRows(A, { amount: { pct: 25 } }, false)]) {
+    assert.ok(rows.flat().every((b) => b.callback_data.length <= 64));
+    assert.ok(rows.every((r) => r.length <= 8));
+  }
+  assert.equal(pos.repoAmountRows(A, { amount: { pct: 25 } }, false)[0][1].text, "✅ 25%");
+});

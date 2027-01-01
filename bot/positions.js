@@ -1,15 +1,15 @@
 // 📊 Positions: compact list + per-position detail card (opened by the bot or manually on Meteora).
-import { sendMessage, sendMessageWithButtons, sendHtmlWithButtons, editHtmlWithButtons, sendPhoto } from "../telegram.js";
+import { sendMessage, sendMessageWithButtons, sendHtmlWithButtons, editHtmlWithButtons, sendPhoto, deleteMessage } from "../telegram.js";
 import { renderPnlCard, durationSince, fetchCandles, priceAt } from "./pnl-card.js";
 import { claimFees, closePosition, repositionClassic } from "../engine/dlmm.js";
 import { claimFeesPro, closePositionPro, repositionPro } from "../engine/dlmmPro.js";
 import { computePositions } from "../engine/pnl.js";
-import { getWallet, getConnection, swapToken, normalizeMint } from "../engine/wallet.js";
+import { getWallet, getConnection, swapToken, normalizeMint, getWalletBalances } from "../engine/wallet.js";
 import { PublicKey } from "@solana/web3.js";
 import { loadPositions, removePosition, addPosition, addHistory, loadSettings, saveSettings } from "../store.js";
 import { getSession, resetSession } from "./session.js";
 import { fmtUsd, shortAddr, solscanTx, solscanAccount, strategyLabel } from "./format.js";
-import { strategyChoices, resolveStrategy, chunk } from "./custom-strat.js";
+import { strategyChoices, resolveStrategy, chunk, listCustom } from "./custom-strat.js";
 import { log } from "../logger.js";
 import { removeAutoCfg } from "../auto-flip.js";
 import { forgetWatched } from "./close-watch.js";
@@ -50,7 +50,10 @@ export function updatedAt(now = new Date()) {
 // Merge on-chain PnL with the local store (name/strategy for bot-opened positions).
 async function buildPositionList() {
   const wallet = getWallet().publicKey.toString();
+  const t0 = Date.now();
   const pnl = await computePositions(wallet);
+  const ms = Date.now() - t0;
+  if (ms > 1500) log("positions_slow", `${ms} ms for ${(pnl.positions || []).length} position(s)`);
   const stored = loadPositions();
   const list = (pnl.positions || []).map((p) => {
     const meta = stored.find((s) => s.position === p.position) || {};
@@ -404,7 +407,7 @@ export async function cardData(p, { exit = false, exitLabel, unit = currentUnit(
   const ageMin = Number.isFinite(Number(p.age_minutes)) ? Number(p.age_minutes) : null;
   const opened = p.opened_at ? Math.floor(new Date(p.opened_at).getTime() / 1000) : ageMin != null ? now - ageMin * 60 : null;
   let candles = given || [];
-  const strategyP = detectStrategy(p);
+  const strategyP = detectStrategy(p, { customs: listCustom() });
   if (opened && !given) {
     try { candles = await fetchCandles(p.pool, opened, now); } catch (e) { log("card_warn", `candles: ${e.message}`); }
   }
@@ -553,7 +556,46 @@ export function repositionSummary(p, strategy) {
 
 // ─── Reposition: confirm screen with ⚙️ Atur / 🔄 Refresh / ✅ Konfirmasi ─────────
 // Choices live per position (not in the session) so another flow cannot wipe them.
-const repoDraft = new Map(); // position -> { strategy, width }
+const repoDraft = new Map(); // position -> { strategy, width, amount }
+
+// ─── Reposition amount ───────────────────────────────────────────────────────────
+// amount = null -> everything that comes out of the old position (default, same as before)
+//        | { sol: n } -> exactly n SOL (SOL side of a SOL pool; tops up from the wallet if more)
+//        | { pct: n } -> n % of what comes out (token side or a USDC/other quote pool)
+const SOL_REPO_RESERVE = 0.1; // classic keeps ~0.1 SOL for rent + fees, Pro ~0.04 + rent reserve
+
+/** True when the re-add side is SOL (so an exact SOL amount makes sense). */
+export const repoSolSide = (p, side) => side === "y" && quoteSymbol(p).toUpperCase() === "SOL";
+
+/** Label of the amount choice. `estSol` = SOL the old position holds now. */
+export function repoAmountLabel(amount, p, side, estSol) {
+  const what = side === "y" ? quoteSymbol(p) : "token";
+  if (!amount) return repoSolSide(p, side) && estSol > 0 ? `Semua · ≈ ${fmtSol(estSol)} SOL` : `Semua ${what} hasil posisi lama`;
+  if (amount.sol != null) return `${fmtSol(amount.sol)} SOL`;
+  return `${amount.pct}% ${what} hasil posisi lama`;
+}
+
+/**
+ * Wallet check BEFORE the old position is closed: an exact SOL amount above what comes out is
+ * topped up from the wallet. Returns an error string, or null when it fits.
+ */
+export function repoAmountError(amount, { estSol, walletSol }) {
+  if (!amount || amount.sol == null) return null;
+  if (!Number.isFinite(walletSol)) return "Saldo wallet gagal dibaca, coba 🔄 Refresh.";
+  const max = Math.max(0, num(estSol) + walletSol - SOL_REPO_RESERVE);
+  if (amount.sol > max) return `Saldo kurang. Maks ≈ ${fmtSol(max)} SOL (isi posisi + wallet, sisa ${SOL_REPO_RESERVE} SOL buat sewa + gas).`;
+  return null;
+}
+
+const fmtSol = (v) => String(Number(num(v).toFixed(num(v) >= 10 ? 2 : 4)));
+
+/** SOL the old position holds now (only meaningful on the SOL side, where it is all SOL). */
+const repoEstSol = (p) => num(p.total_value_sol);
+
+async function walletSolNow() {
+  const b = await Promise.race([getWalletBalances({}).catch(() => null), new Promise((r) => setTimeout(() => r(null), 2500))]);
+  return b && !b.error && Number.isFinite(b.sol) ? b.sol : NaN;
+}
 
 /** Price step of one unit: classic bin step, or one Pro tick-spacing column, in bps. */
 const unitBps = (p) => (isPro(p) ? (1.0001 ** num(p.tick_spacing) - 1) * 1e4 : num(p.bin_step));
@@ -598,7 +640,7 @@ async function loadRepo(a, { fresh = true } = {}) {
   if (!p) return null;
   let d = repoDraft.get(a);
   if (!d) {
-    d = { strategy: await detectStrategy(p).catch(() => null), width: oldWidth(p) };
+    d = { strategy: await detectStrategy(p, { customs: listCustom() }).catch(() => null), width: oldWidth(p) };
     repoDraft.set(a, d);
   }
   return { p, d, sum: repositionSummary(p, d.strategy) };
@@ -614,12 +656,14 @@ function repoText(p, d, sum) {
     "",
     `Strategi: <b>${d.strategy ? esc(strategyLabel(d.strategy)) : "belum kebaca, pilih di ⚙️ Atur"}</b>`,
     `Range baru: <b>${plan.units} ${unit}</b> (${pct1(plan.pct)} ${sum.side === "y" ? "di bawah" : "di atas"} harga)${d.width === old ? " · sama kayak lama" : ` · lama ${old} ${unit}`}`,
+    `Amount: <b>${esc(repoAmountLabel(d.amount, p, sum.side, repoEstSol(p)))}</b>`,
+    ...(d.amountError ? [`⚠️ ${esc(d.amountError)}`] : []),
     `🕐 <i>harga per ${updatedAt()}</i>`,
   ].join("\n");
 }
 
 const repoButtons = (a, d) => [
-  [{ text: "⚙️ Atur", callback_data: `pos:rpa:${a}` }, { text: "🔄 Refresh", callback_data: `pos:rpr:${a}` }, { text: "✅ Konfirmasi", callback_data: d.strategy ? `pos:rpg:${a}` : `pos:rpa:${a}` }],
+  [{ text: "⚙️ Atur", callback_data: `pos:rpa:${a}` }, { text: "🔄 Refresh", callback_data: `pos:rpr:${a}` }, { text: "✅ Konfirmasi", callback_data: d.strategy && !d.amountError ? `pos:rpg:${a}` : `pos:rpa:${a}` }],
   backTo(a),
 ];
 
@@ -631,6 +675,7 @@ async function confirmReposition(msg, a, { keepDraft = false } = {}) {
     repoDraft.delete(a);
     return editHtmlWithButtons(`🔄 <b>Reposition ${esc(positionName(r.p))}</b>\nPosisi masih in range, belum perlu dipindah.`, msg.messageId, [[{ text: "⬅️ Kembali", callback_data: `pos:v:${a}` }]]);
   }
+  r.d.amountError = repoAmountError(r.d.amount, { estSol: repoEstSol(r.p), walletSol: r.d.amount?.sol != null ? await walletSolNow() : NaN });
   return editHtmlWithButtons(repoText(r.p, r.d, r.sum), msg.messageId, repoButtons(a, r.d));
 }
 
@@ -647,15 +692,71 @@ async function repoSettings(msg, a) {
     if (n && !widths.some((w) => w.n === n)) widths.push({ key: String(i), n, label: `${rp.down}%` });
   }
   const unit = isPro(p) ? "kolom" : "bin";
+  const solSide = repoSolSide(p, sum.side);
+  const est = repoEstSol(p);
   return editHtmlWithButtons([
     `⚙️ <b>Atur reposition ${esc(positionName(p))}</b>`,
     `Strategi: <b>${d.strategy ? esc(strategyLabel(d.strategy)) : "-"}</b> · Range: <b>${d.width} ${unit}</b> (${pct1(widthPct(d.width, step, sum.side))})`,
+    `Amount: <b>${esc(repoAmountLabel(d.amount, p, sum.side, est))}</b>`,
     "Range % = lebar dari harga sekarang ke ujung range.",
+    solSide
+      ? "Amount lebih dari isi posisi lama = sisanya diambil dari wallet. Kurang dari isi = sisanya tetap di wallet."
+      : `Amount = berapa persen ${sum.side === "y" ? quoteSymbol(p) : "token"} hasil posisi lama yang dipasang lagi, sisanya tetap di wallet.`,
   ].join("\n"), msg.messageId, [
     ...chunk(strats.map((c) => ({ text: d.strategy === c.key ? `✅ ${c.label}` : c.label, callback_data: `pos:rps:${a}:${c.code}` }))),
     widths.map((w) => ({ text: d.width === w.n ? `✅ ${w.label}` : w.label, callback_data: `pos:rpw:${a}:${w.key}` })),
+    ...repoAmountRows(a, d, solSide),
     [{ text: "⬅️ Kembali", callback_data: `pos:rpb:${a}` }],
   ]);
+}
+
+/** Amount buttons: "Semua" + SOL presets + typed (SOL side), or "Semua" + 25/50/75 % (other sides). */
+export function repoAmountRows(a, d, solSide) {
+  const cur = d.amount;
+  const mark = (on, t) => (on ? `✅ ${t}` : t);
+  const all = { text: mark(!cur, "Semua"), callback_data: `pos:rpm:${a}:all` };
+  if (!solSide) {
+    return [[all, ...[25, 50, 75].map((n) => ({ text: mark(cur?.pct === n, `${n}%`), callback_data: `pos:rpm:${a}:p${n}` }))]];
+  }
+  const presets = (loadSettings().amountPresets || []).slice(0, 4);
+  const typed = cur?.sol != null && !presets.includes(cur.sol);
+  return [
+    [all, ...presets.map((v, i) => ({ text: mark(cur?.sol === v, `${v} SOL`), callback_data: `pos:rpm:${a}:s${i}` }))],
+    [{ text: mark(typed, typed ? `✏️ ${fmtSol(cur.sol)} SOL` : "✏️ Ketik SOL"), callback_data: `pos:rpm:${a}:t` }],
+  ];
+}
+
+/** "pos:rpm" arg = "<position>:<all|s<preset>|p<pct>|t>". */
+async function repoPickAmount(msg, arg) {
+  const [a, key] = String(arg).split(":");
+  const r = await loadRepo(a, { fresh: false });
+  if (!r?.sum) return confirmReposition(msg, a);
+  const solSide = repoSolSide(r.p, r.sum.side);
+  let amount = r.d.amount ?? null;
+  if (key === "all") amount = null;
+  else if (/^p\d+$/.test(key || "") && !solSide) amount = { pct: Number(key.slice(1)) };
+  else if (/^s\d+$/.test(key || "") && solSide) {
+    const v = (loadSettings().amountPresets || [])[Number(key.slice(1))];
+    if (v > 0) amount = { sol: v };
+  } else if (key === "t" && solSide) {
+    const prompt = await sendMessage("Ketik amount SOL buat posisi baru, mis: 2.5");
+    const promptId = prompt?.result?.message_id;
+    const handler = async (text, incoming) => {
+      await deleteMessage(incoming?.message_id).catch(() => null);
+      const v = Number(String(text || "").trim().replace(",", "."));
+      if (!(v > 0) || v > 1e6) {
+        getSession().awaitingText = handler;
+        return sendMessage("❌ Amount harus angka > 0. Ketik lagi.");
+      }
+      await deleteMessage(promptId).catch(() => null);
+      repoDraft.set(a, { ...(repoDraft.get(a) || r.d), amount: { sol: v } });
+      return repoSettings(msg, a);
+    };
+    getSession().awaitingText = handler;
+    return null;
+  }
+  repoDraft.set(a, { ...r.d, amount });
+  return repoSettings(msg, a);
 }
 
 /** "pos:rps" arg = "<position>:<strategy>". */
@@ -688,12 +789,20 @@ async function doReposition(msg, a) {
   if (!p) return showPositions(msg.messageId);
   repoBusy.add(a);
   try {
-    const choice = repoDraft.get(a) || { strategy: await detectStrategy(p).catch(() => null), width: oldWidth(p) };
+    const choice = repoDraft.get(a) || { strategy: await detectStrategy(p, { customs: listCustom() }).catch(() => null), width: oldWidth(p) };
     if (!choice.strategy) return repoSettings(msg, a); // never fall back to Spot silently
+    // Amount check before anything is closed: the old position must never close into a deploy that cannot fit.
+    const amountErr = repoAmountError(choice.amount, { estSol: repoEstSol(p), walletSol: choice.amount?.sol != null ? await walletSolNow() : NaN });
+    if (amountErr) {
+      repoDraft.set(a, { ...choice, amountError: amountErr });
+      return confirmReposition(msg, a, { keepDraft: true });
+    }
     await editHtmlWithButtons("⏳ Reposition berjalan…", msg.messageId, []);
     const res = await (isPro(p) ? repositionPro : repositionClassic)({
       position_address: p.position, pool_address: p.pool, strategy: choice.strategy, pool_name: positionName(p),
       ...(isPro(p) ? { columns: choice.width } : { bins: choice.width }),
+      ...(choice.amount?.sol != null ? { amount_raw: BigInt(Math.floor(choice.amount.sol * 1e9)) } : {}),
+      ...(choice.amount?.pct != null ? { amount_pct: choice.amount.pct } : {}),
     });
     repoDraft.delete(a);
     if (res.dry_run) return sendMessageWithButtons("🧪 DRY RUN · reposition tidak dikirim.", [MENU_ROW]);
@@ -754,5 +863,6 @@ export function registerPositionsFlow({ commandHandlers, callbackHandlers }) {
     { prefix: "pos:rpb", fn: (msg, a) => confirmReposition(msg, a, { keepDraft: true }) },
     { prefix: "pos:rps", fn: repoPickStrategy },
     { prefix: "pos:rpw", fn: repoPickWidth },
+    { prefix: "pos:rpm", fn: repoPickAmount },
   );
 }

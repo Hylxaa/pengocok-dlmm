@@ -11,8 +11,14 @@ rpcs.json
 auto-flip.json
 close-watch.json
 strategy-cache.json
+flip-resume.json
 card-bg*.img
 positions.*.json
 history.*.json
 *.tmp
 .*.mjs
+# EVM engine data (STORE_DIR/evm-data) + TypeScript build output
+evm-data/
+evm/data/
+evm/dist/
+hub-mode.json

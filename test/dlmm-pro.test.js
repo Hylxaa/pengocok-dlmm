@@ -149,3 +149,38 @@ test("SOL side re-adds everything that came out, estimate only blocks absurd jum
   assert.equal(reAddAmount({ ...base, gotY: 40_000_000_000n, planAmount: 4_000_000_000n }), 4_000_000_000n, "an unrelated deposit is not swept in");
   assert.equal(reAddAmount({ ...base, gotY: 4_200_000_000n, planAmount: 4_000_000_000n, lamports: 4_100_000_000n }), 4_085_000_000n, "keeps rent free");
 });
+
+test("Pro flip re-add: a moved price (6019 / insufficient funds / stale blockhash) is retried, real bugs are not", async () => {
+  const { isRetryableFlipAdd, FLIP_PRO_ATTEMPTS } = await import("../engine/dlmmPro.js");
+  // Real MOLLOP-SOL Auto flip 65kxbkVY: kept part AddLiquidityImbalance hit ExceededSlippage.
+  const real = new Error('Transaction 65kxbkVYx4kPFREEBZoSJtP2wPinqN2azyNpNQnjhpMnGPxyacSmeJ8yDv1QkhW7YWmtH4H4DzC5fmXBJmP7sESL resulted in an error. \nStatus: ({"err":{"InstructionError":[8,{"Custom":6019}]}}).');
+  assert.equal(isRetryableFlipAdd(real), true);
+  assert.equal(isRetryableFlipAdd(new Error('Simulation failed. Logs: ["Program log: Error: insufficient funds"]')), true);
+  assert.equal(isRetryableFlipAdd(new Error("Simulation failed. Blockhash not found")), true);
+  assert.equal(isRetryableFlipAdd(new Error("Slot posisi penuh (maks 20 range)")), false);
+  assert.ok(FLIP_PRO_ATTEMPTS >= 3);
+});
+
+test("Pro flip leftover: kept part at the price took less than its cap -> rest is topped up; dust and old tokens stay", async () => {
+  const { proLeftover, isRetryableFlipAdd } = await import("../engine/dlmmPro.js");
+  // Real kYviW flip 5if8RZHi: 111916504742 out, active-column cap 12286378944 took 5431320594 -> 6855058359 left.
+  assert.equal(proLeftover({ have: 6855058359n, baseline: 0n, amount: 99630125798n, side: "token" }), 6855058359n);
+  assert.equal(proLeftover({ have: 46n, baseline: 0n, amount: 99630125798n, side: "token" }), 0n, "dust");
+  assert.equal(proLeftover({ have: 9_000_000n, baseline: 9_000_000n, amount: 1000n, side: "token" }), 0n, "tokens bos already held");
+  // Price crossed a whole column since the quote: kept part asks for an asset it no longer takes.
+  assert.equal(isRetryableFlipAdd(new Error("Transaction simulation failed: Error processing Instruction 4: custom program error: 0x1797. Program log: AnchorError occurred. Error Code: AmountIsZero. Error Number: 6039.")), true);
+});
+
+test("Pro deposit API: first open (no cache) waits at most firstMs, then the slow answer fills the cache", async () => {
+  const { proDeposits } = await import("../engine/dlmmPro.js");
+  let release;
+  const hang = () => new Promise((r) => { release = () => r({ p: { d: 7 } }); });
+  const t = Date.now();
+  const first = await proDeposits("Wnew", "Pnew", { fetcher: hang, fastMs: 20, firstMs: 60 });
+  assert.ok(Date.now() - t < 500, "screen not held by a hanging API");
+  assert.deepEqual(first, {});
+  release();
+  await new Promise((r) => setTimeout(r, 5));
+  const next = await proDeposits("Wnew", "Pnew", { fetcher: () => new Promise(() => {}), fastMs: 20, firstMs: 60 });
+  assert.deepEqual(next, { p: { d: 7 } }, "next refresh uses the late answer");
+});

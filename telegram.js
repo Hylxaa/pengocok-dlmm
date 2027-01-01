@@ -201,9 +201,9 @@ export const REPLY_KEYBOARD = {
   is_persistent: true,
 };
 
-export async function sendHtmlWithReplyKeyboard(html) {
+export async function sendHtmlWithReplyKeyboard(html, keyboard = REPLY_KEYBOARD) {
   if (!TOKEN || !chatId) return;
-  return postTelegram("sendMessage", { text: String(html).slice(0, 4096), parse_mode: "HTML", reply_markup: REPLY_KEYBOARD });
+  return postTelegram("sendMessage", { text: String(html).slice(0, 4096), parse_mode: "HTML", reply_markup: keyboard });
 }
 
 export async function sendHtmlWithButtons(html, inlineKeyboard) {
@@ -274,6 +274,20 @@ export function dispatch(update, job) {
   return mainLane.then(() => finished);
 }
 
+// Hub (one bot for Solana + EVM): bot.js may claim an authorized update before the Solana
+// handlers see it (e.g. forward it to the EVM process). Returns true when claimed.
+let _preRoute = null;
+export function setPreRoute(fn) { _preRoute = fn; }
+
+function preRouted(update) {
+  if (!_preRoute) return false;
+  const cq = update.callback_query;
+  const probe = cq?.message ? { chat: cq.message.chat, from: cq.from } : update.message;
+  if (!probe || !isAuthorizedIncomingMessage(probe)) return false;
+  try { return _preRoute(update) === true; }
+  catch (e) { log("telegram_error", `preRoute: ${e?.message || e}`); return false; }
+}
+
 async function poll(onMessage) {
   while (_polling) {
     try {
@@ -285,6 +299,7 @@ async function poll(onMessage) {
       const data = await res.json();
       for (const update of data.result || []) {
         _offset = update.update_id + 1;
+        if (preRouted(update)) continue;
         const callback = update.callback_query;
         if (callback?.data && callback?.message) {
           const callbackMsg = {

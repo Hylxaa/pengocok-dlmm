@@ -57,3 +57,28 @@ test("Pro shape from stacked web layers (real RUSHPAD GnuSfrhB = web Bid-Ask, 8 
     }
   }
 });
+
+test("Pro custom match: bos's manual web 'sea' (real 5YfsCYf1) is read as sea, built-ins stay built-in", async () => {
+  const { detectStrategy } = await import("../engine/strategy.js");
+  const { meteoraProLayers } = await import("../engine/dlmmPro.js");
+  // Decoded open_position + add_liquidity of tx 5cQYu8TY (Meteora web custom "sea", 55 columns of 128).
+  const L = [["-35712", "-33152", "0411610c08"], ["-35712", "-32640", "0822c21810"], ["-35712", "-32256", "0411610c08"], ["-35712", "-31872", "0411610c08"],
+    ["-29184", "-28672", "0411610c08"], ["-30080", "-28672", "0411610c08"], ["-30464", "-28672", "0411610c08"], ["-35712", "-28672", "0c34232418"]];
+  const real = { kind: "pro", lower_tick: -35712, upper_tick: -28672, tick_spacing: 128, active_tick: -27000,
+    tick_ranges: L.map(([lo, hi, l]) => ({ lower: Number(lo), upper: Number(hi), liquidity: String(parseInt(l, 16)) })) };
+  const sea = { key: "k65543334578888888888888888888888" }, ladder = { key: "k22224444556677888888888888888888" };
+  assert.equal(await detectStrategy(real, { customs: [sea, ladder] }), sea.key, "manual web sea = sea");
+  assert.equal(await detectStrategy(real, { customs: [ladder] }), "wave", "no matching custom = nearest built-in, never a wrong custom");
+  assert.equal(await detectStrategy(real), "wave", "no customs saved = old behaviour");
+  // Built-ins drawn by the bot/web must keep their own name even with customs saved.
+  const sqrtAt = (t) => 1.0001 ** (t / 2);
+  for (const st of ["spot", "curve", "bid_ask", "wave"]) {
+    for (const [cur, lo, hi, side] of [[-27000, -35712, -28672, "y"], [-36000, -35712, -28672, "x"]]) {
+      const pool = { tickCurrentId: cur, tickSpacing: 128, sqrtPrice: sqrtAt(cur) };
+      const rs = meteoraProLayers({ strategy: st, pool, lower: lo, upper: hi, sqrtAt, side });
+      const p = { kind: "pro", lower_tick: lo, upper_tick: hi, tick_spacing: 128, active_tick: cur,
+        tick_ranges: rs.map((r) => ({ lower: r.tickLowerId, upper: r.tickUpperId, liquidity: String(Math.round(1e6 * Number(r.weight || 1))) })) };
+      assert.equal(await detectStrategy(p, { customs: [sea, ladder, { key: "k88888888888888888888888888888888" }] }), st, `${st} side ${side}`);
+    }
+  }
+});

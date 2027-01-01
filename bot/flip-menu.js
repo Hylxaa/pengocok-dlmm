@@ -1,8 +1,9 @@
 // 🔁 Withdraw & Add on a position: menu with manual Token / SOL and Auto.
 import { sendMessage, sendHtmlWithButtons, editHtmlWithButtons } from "../telegram.js";
-import { withdrawAndAdd, planWithdrawAdd, getActiveBin } from "../engine/dlmm.js";
-import { withdrawAndAddPro, planWithdrawAddPro, getActiveColumnPro, poolKind } from "../engine/dlmmPro.js";
+import { withdrawAndAdd, planWithdrawAdd, getActiveBin, readdClassic } from "../engine/dlmm.js";
+import { withdrawAndAddPro, planWithdrawAddPro, getActiveColumnPro, poolKind, readdPro } from "../engine/dlmmPro.js";
 import { activeAddress, getKeypairFor } from "../wallets.js";
+import { getResume, saveResume, clearResume } from "./flip-resume.js";
 import { getAutoCfg, setAutoCfg, removeAutoCfg, listEnabled, sidesFor, shouldFlip, moveSteps, priceMovePct, BIN_MOVE_CHOICES, MOVE_PCT_CHOICES } from "../auto-flip.js";
 import { findPosition, updatedAt } from "./positions.js";
 import { solscanTx, strategyLabel } from "./format.js";
@@ -28,8 +29,8 @@ const splitArg = (arg) => {
 };
 // Classic DLMM vs DLMM Pro (tick pools): same flows, different engine.
 const ENGINE = {
-  dlmm: { plan: planWithdrawAdd, flip: withdrawAndAdd, active: getActiveBin },
-  pro: { plan: planWithdrawAddPro, flip: withdrawAndAddPro, active: getActiveColumnPro },
+  dlmm: { plan: planWithdrawAdd, flip: withdrawAndAdd, active: getActiveBin, readd: readdClassic },
+  pro: { plan: planWithdrawAddPro, flip: withdrawAndAddPro, active: getActiveColumnPro, readd: readdPro },
 };
 const engineOf = (kind) => ENGINE[kind === "pro" ? "pro" : "dlmm"];
 const unitOf = (kind) => (kind === "pro" ? "range" : "bin");
@@ -124,6 +125,52 @@ function resultText(name, side, strategy, res) {
   ].join("\n");
 }
 
+// ─── 🔁 Add ulang (after "Withdraw berhasil tapi add gagal") ──────────
+
+/** Buttons under a half-done flip: Add ulang can be tapped again and again until it lands. */
+export const readdRows = (addr) => [
+  [{ text: "🔁 Add ulang", callback_data: `flip:r:${addr}` }],
+  [{ text: "📊 Lihat posisi", callback_data: `pos:r:${addr}` }],
+];
+
+/** Remember what a failed add left in the wallet. Returns true when a resume was recorded. */
+function rememberPartial(addr, res, info) {
+  if (!res?.partial || !res.resume) return false;
+  saveResume(addr, { ...info, resume: res.resume });
+  return true;
+}
+
+async function runReadd(msg, addr) {
+  const rec = getResume(addr);
+  if (!rec) return sendHtmlWithButtons("ℹ️ Tidak ada yang perlu di-add ulang untuk posisi ini (sudah masuk, atau data sudah dihapus).", [[{ text: "📊 Lihat posisi", callback_data: `pos:r:${addr}` }]]);
+  if (busy.has(addr)) return sendMessage("⏳ Add ulang posisi ini masih berjalan, tunggu sebentar.");
+  const owner = getKeypairFor(rec.wallet);
+  if (!owner) return sendMessage("❌ Wallet posisi ini sudah dihapus dari bot.");
+  busy.add(addr);
+  try {
+    if (msg?.messageId) await editHtmlWithButtons("⏳ Add ulang berjalan…", msg.messageId, []).catch(() => null);
+    const res = await engineOf(rec.kind).readd({ pool_address: rec.pool, position_address: addr, strategy: rec.strategy, resume: rec.resume, owner });
+    if (res.success) {
+      clearResume(addr);
+      const cfg = getAutoCfg(addr);
+      // Auto was switched off only because of this half-done flip: switch it back on.
+      const reAuto = rec.auto && cfg.wallet;
+      if (cfg.enabled || reAuto) setAutoCfg(addr, { enabled: true, anchors: { ...(cfg.anchors || {}), [rec.side]: res.activeBin }, lastErrorAt: 0 });
+      const text = esc(resultText(rec.name, rec.side, rec.strategy, res)).replace(/^✅ Withdraw &amp; Add/, "<b>✅ Add ulang berhasil</b>") + (reAuto ? "\nAuto Withdraw &amp; Add nyala lagi." : "");
+      return sendHtmlWithButtons(text, [[{ text: "📊 Lihat posisi", callback_data: `pos:r:${addr}` }]]);
+    }
+    if (res.position_missing) {
+      clearResume(addr);
+      return sendHtmlWithButtons(`ℹ️ Posisi ${esc(rec.name)} sudah tertutup. Aset tetap di wallet.`, [[{ text: "📊 Positions", callback_data: "pos" }]]);
+    }
+    if (/sudah tidak ada di wallet/.test(res.error || "")) clearResume(addr);
+    const again = getResume(addr);
+    return sendHtmlWithButtons(`❌ Add ulang gagal: ${esc(res.error)}${again ? "\nAset masih di wallet, tap 🔁 Add ulang lagi." : ""}`, again ? readdRows(addr) : [[{ text: "📊 Lihat posisi", callback_data: `pos:r:${addr}` }]]);
+  } finally {
+    busy.delete(addr);
+  }
+}
+
 async function runManual(msg, arg) {
   const { codes: [s, st], addr } = splitArg(arg);
   const side = SIDE[s], strategy = STRATS[st];
@@ -139,8 +186,10 @@ async function runManual(msg, arg) {
     if (cfg.enabled && res.success && !res.skipped) {
       setAutoCfg(addr, { anchors: { ...(cfg.anchors || {}), [side]: res.activeBin ?? res.plan?.activeBin } });
     }
+    if (res.success && !res.skipped) clearResume(addr);
+    const resumable = rememberPartial(addr, res, { pool: p.pool, kind: p.kind === "pro" ? "pro" : "dlmm", side, strategy, wallet: activeAddress(), name: nameOf(p) });
     return sendHtmlWithButtons(esc(resultText(nameOf(p), side, strategy, res)).replace(/^(✅ Withdraw &amp; Add)/, "<b>$1</b>"),
-      [[{ text: "📊 Lihat posisi", callback_data: `pos:r:${addr}` }]]);
+      resumable ? readdRows(addr) : [[{ text: "📊 Lihat posisi", callback_data: `pos:r:${addr}` }]]);
   } finally {
     busy.delete(addr);
   }
@@ -362,7 +411,9 @@ export async function runAutoFlips({ notify = sendHtmlWithButtons, flip, activeB
       if (res.partial) {
         // Assets left in the wallet: stop auto so it never retries a half-done flip.
         setAutoCfg(addr, { enabled: false });
-        await notify(`⚠️ <b>Auto Withdraw &amp; Add dimatikan</b> · ${esc(cfg.name)}\n${esc(resultText(cfg.name, side, cfg.strategy, res))}`, []);
+        const resumable = rememberPartial(addr, res, { pool: cfg.pool, kind: cfg.kind === "pro" ? "pro" : "dlmm", side, strategy: cfg.strategy, wallet: cfg.wallet, name: cfg.name, auto: true });
+        await notify(`⚠️ <b>Auto Withdraw &amp; Add dimatikan</b> · ${esc(cfg.name)}\n${esc(resultText(cfg.name, side, cfg.strategy, res))}${resumable ? "\nTap 🔁 Add ulang buat pasang lagi (Auto nyalain lagi setelahnya)." : ""}`,
+          resumable ? readdRows(addr) : []);
         break;
       }
       if (Date.now() - (fresh.lastErrorAt || 0) > ERROR_NOTIFY_MS) {
@@ -402,6 +453,7 @@ export function registerFlipFlow({ callbackHandlers }) {
     },
     { prefix: "flip:c", fn: showConfirm },
     { prefix: "flip:g", fn: runManual },
+    { prefix: "flip:r", fn: runReadd },
     { prefix: "fa:v", fn: showAuto },
     { prefix: "fa:a", fn: onAsset },
     { prefix: "fa:s", fn: onStrategy },

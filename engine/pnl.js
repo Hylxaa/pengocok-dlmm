@@ -96,10 +96,26 @@ export async function fetchMeteoraPnlForPool(poolAddress, walletAddress) {
 const _symbols = new Map();
 export const symbolOf = (mint) => _symbols.get(mint) || null;
 
-// ─── Jupiter prices (never cached) ──────────────────────────────
+// ─── Jupiter prices ─────────────────────────────────────────────
+// Always fetched fresh. When Jupiter is slow and every mint already has a price from the last
+// answer (< 2 min old), the screen waits 1.2 s and uses those; the slow answer still lands.
+const _lastPrice = new Map(); // mint -> { usd, at }
+const PRICE_FAST_MS = 1200, PRICE_MAX_AGE_MS = 120_000;
+
 export async function getJupiterPrices(mints) {
   const list = unique(mints.map((m) => String(m).trim()));
   if (!list.length) return {};
+  const live = fetchJupiterPrices(list);
+  const now = Date.now();
+  const known = list.every((m) => { const p = _lastPrice.get(m); return p && now - p.at < PRICE_MAX_AGE_MS; });
+  if (!known) return live;
+  const slow = new Promise((r) => setTimeout(() => r(null), PRICE_FAST_MS));
+  const first = await Promise.race([live, slow]);
+  if (first) return first;
+  return Object.fromEntries(list.map((m) => [m, _lastPrice.get(m).usd]));
+}
+
+async function fetchJupiterPrices(list) {
   try {
     const res = await fetch(`${JUP_SEARCH}?query=${list.join(",")}`, { headers: { accept: "application/json" }, signal: AbortSignal.timeout(6000) });
     if (!res.ok) throw new Error(`Jupiter ${res.status}`);
@@ -108,6 +124,7 @@ export async function getJupiterPrices(mints) {
     for (const a of assets) {
       out[a.id] = maybeNum(a.usdPrice);
       if (a.symbol) _symbols.set(a.id, String(a.symbol));
+      if (out[a.id] != null) _lastPrice.set(a.id, { usd: out[a.id], at: Date.now() });
     }
     return out;
   } catch (e) {
@@ -150,8 +167,15 @@ async function getMeteoraData(conn, walletAddress, flat) {
     if (ageOk && sigsMatch) {
       data = cached.byPosition;
     } else {
-      data = await fetchMeteoraPnlForPool(pool, walletAddress);
-      _meteoraCache.set(pool, { at: Date.now(), byPosition: data, sigByPosition });
+      const live = fetchMeteoraPnlForPool(pool, walletAddress).then((d) => {
+        _meteoraCache.set(pool, { at: Date.now(), byPosition: d, sigByPosition });
+        return d;
+      });
+      // A stale cache beats a hanging API (8 s timeout): wait 1.5 s, then use it; the bot's own
+      // deposit record still corrects a partial answer in buildPosition.
+      data = cached
+        ? (await Promise.race([live, new Promise((r) => setTimeout(() => r(null), 1500))])) ?? cached.byPosition
+        : await live;
     }
     for (const addr of positionAddrs) byPosition[addr] = data[addr] || null;
   }));

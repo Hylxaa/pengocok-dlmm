@@ -1,12 +1,14 @@
 {
-  "name": "manual-dlmm-bot",
+  "name": "pulse-lp",
   "version": "1.0.0",
   "type": "module",
-  "description": "Manual Meteora DLMM Telegram bot — deploy/exit with Spot, Bid-Ask, Curve strategies",
+  "description": "Pulse LP: manual LP Telegram bot for Meteora DLMM (Solana) and Uniswap v3/v4 (Robinhood, Base, BSC, Ethereum)",
   "main": "bot.js",
   "scripts": {
     "start": "node bot.js",
-    "test": "node --test",
+    "test": "node --test test/ && npm run test:evm",
+    "test:evm": "node --import tsx --test evm/tests/*.test.ts",
+    "typecheck": "tsc -p evm --noEmit",
     "smoke": "node scripts/smoke.js",
     "postinstall": "node scripts/patch-anchor.js"
   },
@@ -15,11 +17,24 @@
     "@meteora-ag/dlmm-pro-sdk": "^0.2.0",
     "@napi-rs/canvas": "^1.0.2",
     "@solana/web3.js": "^1.95.0",
+    "@uniswap/sdk-core": "7.18.0",
+    "@uniswap/v3-sdk": "3.31.0",
+    "@uniswap/v4-sdk": "2.3.0",
     "bn.js": "^5.2.1",
     "bs58": "^5.0.0",
-    "dotenv": "^17.3.1"
+    "dotenv": "^17.3.1",
+    "ethers": "5.7.2",
+    "grammy": "1.44.0",
+    "jsbi": "^3.2.5",
+    "sharp": "0.35.3",
+    "tsx": "4.23.0",
+    "viem": "2.55.0"
   },
   "engines": {
-    "node": ">=18.0.0"
+    "node": ">=20.0.0"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.1",
+    "typescript": "^5.9.3"
   }
 }

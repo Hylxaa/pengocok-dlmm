@@ -98,6 +98,23 @@ export function planProFlip(slots, cur, spacing, side) {
  * ran low (real case: 89.2B of 634.9B token, 14%, stayed in the wallet and was not sold on exit).
  * SOL side keeps the estimate cap: the lamport delta also carries refunded slot rent and fees.
  */
+/**
+ * Reposition amount. `got` = what the exit returned (raw). `want` = what bos picked (raw), or null
+ * for "everything that came out". More than `got` is topped up from the wallet, never past `free`
+ * (balance minus the rent / fee reserve). Returns { amount, error }.
+ */
+export function repositionAmount({ got, want, free, pct = null, fmt = String }) {
+  if (pct != null) {
+    if (!(pct > 0 && pct <= 100)) return { error: "Persen harus 1-100" };
+    const part = (got * BigInt(Math.round(pct * 100))) / 10000n;
+    return { amount: part < free ? part : free };
+  }
+  if (want == null) return { amount: got < free ? got : free };
+  if (want <= 0n) return { error: "Amount harus > 0" };
+  if (want > free) return { error: `saldo kurang buat amount itu (maks ${fmt(free)})`, max: free };
+  return { amount: want };
+}
+
 export function reAddAmount({ side, gotX, gotY, keepX, keepY, planAmount, ySol, lamports }) {
   if (side === "token") return gotX - keepX;
   // SOL side: everything that came out too. The estimate only guards against an unrelated
@@ -429,65 +446,23 @@ const STRATEGY = { spot: "Spot", curve: "Curve", bid_ask: "BidAsk", wave: "Wave"
  * Withdraw the selected asset from a Pro position and re-add it with `strategy`.
  * Same result shape as the classic engine's withdrawAndAdd.
  */
-export async function withdrawAndAddPro({ pool_address, position_address, side, strategy, owner }) {
-  if (!isProStrategy(strategy)) return { success: false, error: `Strategy tidak valid: ${strategy}` };
-  const conn = getPinnedConnection(); // one RPC for the whole operation
-  let plan;
-  try {
-    plan = await planWithdrawAddPro({ pool_address, position_address, side, conn });
-  } catch (e) {
-    return { success: false, error: e.message, position_missing: isPositionMissing(e.message) };
-  }
-  const what = side === "token" ? "token" : "SOL";
-  if (!plan.take.length || plan.amountRaw <= 0n) {
-    return { success: true, skipped: true, reason: `Tidak ada range ${what}-only untuk diproses.`, plan };
-  }
-  if (plan.room < 1) return { success: false, error: `Slot posisi penuh (maks ${MAX_SLOTS} range).`, plan };
-  if (process.env.DRY_RUN === "true") return { success: true, dry_run: true, plan, message: "DRY RUN — no transaction sent" };
+export const FLIP_PRO_ATTEMPTS = 4;
+const errText = (e) => `${e?.message || ""} ${(e?.logs || e?.transactionLogs || []).join(" ")}`;
+/** A flip re-add that failed only because the price moved / the quote went stale: safe to rebuild. */
+export function isRetryableFlipAdd(e) {
+  // AmountIsZero (6039): the price crossed a whole column since the quote, so the kept part's cap
+  // is for the asset that part no longer takes. Rebuilt on the fresh price it gets the right one.
+  return isPriceMoved(e) || isStaleBlockhash(e) || /Error: insufficient funds|AmountIsZero|"Custom":6039\b|0x1797/i.test(errText(e));
+}
 
-  const wallet = owner || getActiveKeypair();
-  const me = wallet.publicKey;
-  const st = plan.st;
-  const removeTxs = [];
-  const addTxs = [];
-  try {
-    // ── Step 1: withdraw the selected slots, claim fees, drop the emptied slots ──
-    const before = await walletAmounts(conn, me, st);
-    const takeIdx = plan.take.map((t) => t.index).sort((a, b) => a - b);
-    const takeBy = new Map(plan.take.map((t) => [t.index, t]));
-    const takeRanges = takeIdx.map((i) => range(takeBy.get(i).lower, takeBy.get(i).upper));
-    const takeBitmap = st.s.liquidityBitmap(takeIdx);
-    const step1 = [
-      // By bps (bitmap only) instead of explicit liquidities: keeps the tx small with many ranges.
-      () => st.c.position.removeLiquidityByBps({
-        ...baseAccounts(st, me, takeRanges),
-        parameters: { minAmountX: new BN(0), minAmountY: new BN(0), expectedLayoutVersion: null, bps: 10_000, bitmap: takeBitmap },
-      }).then((r) => r.tx),
-      () => st.c.position.claimFee({ ...baseAccounts(st, me, takeRanges), bitmap: takeBitmap }).then((r) => r.tx),
-    ];
-    if (plan.removable.length) {
-      const rm = plan.removable;
-      const slotBy = new Map(st.slots.map((x) => [x.index, x]));
-      step1.push(() => st.c.position.removePosition({
-        pool: st.poolPk, signer: me, owner: me, nftMint: st.nftMint, rentReceiver: me,
-        tickRanges: rm.map((i) => range(slotBy.get(i).lower, slotBy.get(i).upper)),
-        parameters: { expectedLayoutVersion: null, bitmap: st.s.liquidityBitmap(rm) },
-      }).then((r) => r.tx));
-    }
-    await runSteps(conn, wallet, step1, removeTxs);
-    log("flip_pro", `withdraw ${side} slots ${takeIdx.join(",")}: ${removeTxs.join(", ")}`);
-
-    // ── Step 2: put the cut-off parts back, then re-add the asset with the strategy ──
-    const after = await walletAmounts(conn, me, st);
+/** Step 2 of a Pro flip on a fresh price: kept parts back + the strategy add (one atomic tx when it fits). */
+async function flipProStep2({ conn, wallet, me, pool_address, position_address, plan, side, strategy, gotX, gotY, after, addTxs, attempt, beforeSend }) {
     const fresh = await readState(pool_address, position_address, conn);
     const sp = fresh.spacing;
     const f = floorTo(fresh.cur, sp);
     let [lo, hi] = plan.target;
     if (side === "token") lo = Math.max(lo, f + sp);
     else hi = Math.min(hi, f);
-    const gotX = after.x - before.x;
-    // Lamport delta also carries tx fees and refunded slot rent; the plan amount caps it below.
-    const gotY = after.y - before.y + (after.ySol ? 10_000n * BigInt(removeTxs.length) : 0n);
 
     // Kept parts go back with ALL of the asset that is not being flipped (see splitKeep).
     const parts = splitKeep(plan.keep, f, f + sp);
@@ -499,6 +474,10 @@ export async function withdrawAndAddPro({ pool_address, position_address, side, 
     const keepX = keep.reduce((a, k) => a + k.capX, 0n);
     const keepY = keep.reduce((a, k) => a + k.capY, 0n);
     let amount = reAddAmount({ side, gotX, gotY, keepX, keepY, planAmount: plan.amountRaw, ySol: after.ySol, lamports: after.lamports });
+    // Attempts 3-4: keep back 1 / 2 columns of price move so a price that keeps running still fits.
+    const colBps = BigInt(Math.max(1, Math.round((1.0001 ** sp - 1) * 1e4)));
+    const keepBack = BigInt(Math.max(0, Math.min(attempt - 2, 2))) * colBps;
+    if (keepBack > 0n) amount = (amount * (10000n - keepBack)) / 10000n;
     if (lo >= hi) throw new Error(`Harga bergerak masuk ke range (tick ${fresh.cur}); aset disimpan di wallet`);
     if (amount <= 0n) throw new Error("Saldo hasil withdraw tidak terbaca");
 
@@ -547,8 +526,127 @@ export async function withdrawAndAddPro({ pool_address, position_address, side, 
       }).then((r) => r.tx)),
       () => fresh.c.position.addLiquidityByWeight({ ...baseAccounts(fresh, me, stratRanges), parameters: byWeight }).then((r) => r.tx),
     ];
+    if (beforeSend) await beforeSend(attempt);
     await runSteps(conn, wallet, step2, addTxs);
-    log("flip_pro", `add ${side} ${strategy} ticks ${lo}..${hi} (${stratRanges.length} ranges, keep ${keep.length}): ${addTxs.join(", ")}`);
+    return { lo, hi, amount, stratRanges, keep, fresh, sp, shapeRanges: shape.ranges, stratIdx };
+}
+
+/** Rest of a Pro flip still in the wallet: worth another add above 0.1% of the flip (SOL: and > 0.002 SOL). */
+export function proLeftover({ have, baseline, amount, side }) {
+  const left = have - baseline;
+  if (left <= 0n) return 0n;
+  const min = amount / 1000n + (side === "sol" ? 2_000_000n : 0n);
+  return left > min ? left : 0n;
+}
+
+/**
+ * The kept part at the price takes its token/SOL mix from where the price is when the tx lands.
+ * If the price moved inside the active column since the quote, it takes less of the flipped asset
+ * than its cap, and that rest stayed in the wallet (real case 5if8RZHi: cap 12286378944, took
+ * 5431320594, 6855058359 kYviW left = 6.1%). Put it on the strategy ranges that were just added.
+ */
+async function topUpProLeftover({ conn, wallet, me, pool_address, position_address, side, strategy, baseline, amount, res, addTxs }) {
+  try {
+    const st = await readState(pool_address, position_address, conn);
+    const now = await walletAmounts(conn, me, st);
+    const have = side === "token" ? now.x : now.ySol ? now.lamports - RENT_RESERVE - 10_000_000n : now.y;
+    const left = proLeftover({ have, baseline, amount, side });
+    if (left <= 0n) return;
+    const s = st.s;
+    const epoch = BigInt((await conn.getEpochInfo("confirmed")).epoch);
+    const amountX = side === "token" ? left : 0n, amountY = side === "sol" ? left : 0n;
+    const multiplier = s.multiplierFromAmounts({
+      ranges: res.shapeRanges, tickSpacing: st.spacing, currentTickId: st.cur, currentSqrtPrice: st.sqrt,
+      amountX: bn(amountX), amountY: bn(amountY), mintX: st.mintX, mintY: st.mintY, epoch,
+    });
+    if (multiplier.isZero()) return;
+    const byWeight = s.encodeAddLiquidityByWeight({ ranges: res.shapeRanges, positionIndexes: res.stratIdx, maxAmountX: bn(amountX), maxAmountY: bn(amountY), multiplier });
+    byWeight.expectedLayoutVersion = null;
+    const sigs = [];
+    await runSteps(conn, wallet, [() => st.c.position.addLiquidityByWeight({ ...baseAccounts(st, me, res.stratRanges), parameters: byWeight }).then((r) => r.tx)], sigs);
+    addTxs.push(...sigs);
+    res.amount += left;
+    log("flip_pro", `top-up leftover ${left} ${side} (${res.stratRanges.length} ranges): ${sigs.join(", ")}`);
+  } catch (e) {
+    // The flip itself landed; a failed top-up only leaves that rest in the wallet.
+    log("flip_pro_warn", `top-up leftover: ${String(e.message).split("\n")[0]}`);
+  }
+}
+
+export async function withdrawAndAddPro({ pool_address, position_address, side, strategy, owner, beforeSend = null }) {
+  if (!isProStrategy(strategy)) return { success: false, error: `Strategy tidak valid: ${strategy}` };
+  const conn = getPinnedConnection(); // one RPC for the whole operation
+  let plan;
+  try {
+    plan = await planWithdrawAddPro({ pool_address, position_address, side, conn });
+  } catch (e) {
+    return { success: false, error: e.message, position_missing: isPositionMissing(e.message) };
+  }
+  const what = side === "token" ? "token" : "SOL";
+  if (!plan.take.length || plan.amountRaw <= 0n) {
+    return { success: true, skipped: true, reason: `Tidak ada range ${what}-only untuk diproses.`, plan };
+  }
+  if (plan.room < 1) return { success: false, error: `Slot posisi penuh (maks ${MAX_SLOTS} range).`, plan };
+  if (process.env.DRY_RUN === "true") return { success: true, dry_run: true, plan, message: "DRY RUN — no transaction sent" };
+
+  const wallet = owner || getActiveKeypair();
+  const me = wallet.publicKey;
+  const st = plan.st;
+  const removeTxs = [];
+  const addTxs = [];
+  let resume = null; // what a failed step 2 left in the wallet, for "🔁 Add ulang"
+  try {
+    // ── Step 1: withdraw the selected slots, claim fees, drop the emptied slots ──
+    const before = await walletAmounts(conn, me, st);
+    const takeIdx = plan.take.map((t) => t.index).sort((a, b) => a - b);
+    const takeBy = new Map(plan.take.map((t) => [t.index, t]));
+    const takeRanges = takeIdx.map((i) => range(takeBy.get(i).lower, takeBy.get(i).upper));
+    const takeBitmap = st.s.liquidityBitmap(takeIdx);
+    const step1 = [
+      // By bps (bitmap only) instead of explicit liquidities: keeps the tx small with many ranges.
+      () => st.c.position.removeLiquidityByBps({
+        ...baseAccounts(st, me, takeRanges),
+        parameters: { minAmountX: new BN(0), minAmountY: new BN(0), expectedLayoutVersion: null, bps: 10_000, bitmap: takeBitmap },
+      }).then((r) => r.tx),
+      () => st.c.position.claimFee({ ...baseAccounts(st, me, takeRanges), bitmap: takeBitmap }).then((r) => r.tx),
+    ];
+    if (plan.removable.length) {
+      const rm = plan.removable;
+      const slotBy = new Map(st.slots.map((x) => [x.index, x]));
+      step1.push(() => st.c.position.removePosition({
+        pool: st.poolPk, signer: me, owner: me, nftMint: st.nftMint, rentReceiver: me,
+        tickRanges: rm.map((i) => range(slotBy.get(i).lower, slotBy.get(i).upper)),
+        parameters: { expectedLayoutVersion: null, bitmap: st.s.liquidityBitmap(rm) },
+      }).then((r) => r.tx));
+    }
+    await runSteps(conn, wallet, step1, removeTxs);
+    log("flip_pro", `withdraw ${side} slots ${takeIdx.join(",")}: ${removeTxs.join(", ")}`);
+
+    // ── Step 2: put the cut-off parts back, then re-add the asset with the strategy ──
+    const after = await walletAmounts(conn, me, st);
+    const gotX = after.x - before.x;
+    // Lamport delta also carries tx fees and refunded slot rent; the plan amount caps it below.
+    const gotY = after.y - before.y + (after.ySol ? 10_000n * BigInt(removeTxs.length) : 0n);
+    resume = proResume(plan, gotX, gotY);
+    // The add is built against one price. If the price moves before it lands (live token), the
+    // kept part at the price needs another X/Y mix (ExceededSlippage 6019, real case 65kxbkVY) or
+    // the strategy part needs more than the wallet holds. Step 2 is one atomic tx, so nothing
+    // landed: rebuild on a fresh price and send again.
+    let res = null;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        res = await flipProStep2({ conn, wallet, me, pool_address, position_address, plan, side, strategy, gotX, gotY, after, addTxs, attempt, beforeSend });
+        break;
+      } catch (e) {
+        if (addTxs.length || attempt >= FLIP_PRO_ATTEMPTS || !isRetryableFlipAdd(e)) throw e;
+        log("flip_pro", `add retry ${attempt}/${FLIP_PRO_ATTEMPTS - 1}: price moved (${isPriceMoved(e) ? "ExceededSlippage" : /insufficient funds/i.test(errText(e)) ? "insufficient funds" : /AmountIsZero|6039|0x1797/.test(errText(e)) ? "AmountIsZero" : "stale quote"})`);
+        await sleep(300);
+      }
+    }
+    log("flip_pro", `add ${side} ${strategy} ticks ${res.lo}..${res.hi} (${res.stratRanges.length} ranges, keep ${res.keep.length}): ${addTxs.join(", ")}`);
+    await topUpProLeftover({ conn, wallet, me, pool_address, position_address, side, strategy, res, addTxs,
+      baseline: side === "token" ? before.x : before.ySol ? before.lamports : before.y, amount: res.amount });
+    const { lo, hi, amount, stratRanges, fresh, sp } = res;
     return {
       success: true, kind: "pro", plan,
       activeBin: Math.floor(fresh.cur / sp), activeTick: fresh.cur,
@@ -557,7 +655,65 @@ export async function withdrawAndAddPro({ pool_address, position_address, side, 
     };
   } catch (e) {
     log("flip_pro_error", e.message);
-    return { success: false, error: e.message, partial: removeTxs.length > 0 && addTxs.length === 0, remove_txs: removeTxs, add_txs: addTxs, plan };
+    const partial = removeTxs.length > 0 && addTxs.length === 0;
+    return { success: false, error: e.message, partial, resume: partial ? resume : null, remove_txs: removeTxs, add_txs: addTxs, plan };
+  }
+}
+
+/** JSON-safe record of what a failed step 2 must put back (kept parts + strategy part). */
+function proResume(plan, gotX, gotY) {
+  return {
+    kind: "pro", side: plan.side, gotX: gotX.toString(), gotY: gotY.toString(), amountRaw: plan.amountRaw.toString(),
+    target: plan.target, keep: plan.keep.map((k) => ({ lower: k.lower, upper: k.upper, liquidity: k.liquidity.toString() })),
+  };
+}
+
+/**
+ * "🔁 Add ulang" on Pro: run step 2 again from the record of a failed flip (no withdraw). The
+ * amounts are capped by what the wallet holds now, so it never asks for more than is there.
+ */
+export async function readdPro({ pool_address, position_address, strategy, resume, owner }) {
+  if (!isProStrategy(strategy)) return { success: false, error: `Strategy tidak valid: ${strategy}` };
+  if (process.env.DRY_RUN === "true") return { success: true, dry_run: true, plan: { binIds: [] } };
+  const conn = getPinnedConnection();
+  const wallet = owner || getActiveKeypair();
+  const me = wallet.publicKey;
+  const addTxs = [];
+  try {
+    const st = await readState(pool_address, position_address, conn);
+    const after = await walletAmounts(conn, me, st);
+    const side = resume.side;
+    const free = (v, have) => (BigInt(v) < have ? BigInt(v) : have);
+    const gotX = free(resume.gotX, after.x);
+    const gotY = free(resume.gotY, after.ySol ? after.lamports - RENT_RESERVE : after.y);
+    if ((side === "token" ? gotX : gotY) <= 0n) throw new Error(`${side === "token" ? "Token" : "SOL"} hasil withdraw sudah tidak ada di wallet`);
+    const plan = {
+      side, amountRaw: BigInt(resume.amountRaw), target: resume.target,
+      keep: resume.keep.map((k) => ({ lower: k.lower, upper: k.upper, liquidity: BigInt(k.liquidity) })),
+    };
+    let res = null;
+    for (let attempt = 1; ; attempt++) {
+      try {
+        res = await flipProStep2({ conn, wallet, me, pool_address, position_address, plan, side, strategy, gotX, gotY, after, addTxs, attempt });
+        break;
+      } catch (e) {
+        if (addTxs.length || attempt >= FLIP_PRO_ATTEMPTS || !isRetryableFlipAdd(e)) throw e;
+        log("flip_pro", `readd retry ${attempt}/${FLIP_PRO_ATTEMPTS - 1}`);
+        await sleep(300);
+      }
+    }
+    log("flip_pro", `readd ${side} ${strategy} ticks ${res.lo}..${res.hi} (${res.stratRanges.length} ranges, keep ${res.keep.length}): ${addTxs.join(", ")}`);
+    const flipped = side === "token" ? gotX : gotY;
+    const haveBefore = side === "token" ? after.x : after.ySol ? after.lamports - RENT_RESERVE - 10_000_000n : after.y;
+    await topUpProLeftover({ conn, wallet, me, pool_address, position_address, side, strategy, res, addTxs, baseline: haveBefore - flipped, amount: res.amount });
+    return {
+      success: true, kind: "pro", readd: true, plan: { kind: "pro", binIds: [] },
+      activeBin: Math.floor(res.fresh.cur / res.sp), activeTick: res.fresh.cur,
+      range: [res.lo, res.hi], amountRaw: res.amount, ranges: res.stratRanges.length, remove_txs: [], add_txs: addTxs,
+    };
+  } catch (e) {
+    log("flip_pro_error", `readd: ${e.message}`);
+    return { success: false, error: e.message, partial: addTxs.length === 0, resume, remove_txs: [], add_txs: addTxs, position_missing: isPositionMissing(e.message) };
   }
 }
 
@@ -1073,7 +1229,11 @@ export async function closePositionPro({ position_address, pool_address, conn: g
 // but sometimes hangs until the timeout; with a cached answer the Positions screen waits at
 // most PRO_API_FAST_MS and the slow request still refreshes the cache in the background.
 const PRO_API_TIMEOUT_MS = 8000;
-const PRO_API_FAST_MS = 2000;
+// Normal answer ~60 ms. With a cached answer wait 800 ms; without one (first open after a
+// restart / a new pool) wait at most 2.5 s, then show the screen and let the slow answer
+// fill the cache for the next refresh (real hangs: GNsCb4jD 4x on 2026-12-30, 8 s each).
+const PRO_API_FAST_MS = 800;
+const PRO_API_FIRST_MS = 2500;
 const _proDeposits = new Map(); // `${wallet}:${pool}` -> byPosition
 
 async function fetchProDeposits(wallet, pool) {
@@ -1083,12 +1243,15 @@ async function fetchProDeposits(wallet, pool) {
   return Object.fromEntries((body.data || []).map((p) => [p.position_address, p]));
 }
 
-export async function proDeposits(wallet, pool, { fetcher = fetchProDeposits, fastMs = PRO_API_FAST_MS } = {}) {
+export async function proDeposits(wallet, pool, { fetcher = fetchProDeposits, fastMs = PRO_API_FAST_MS, firstMs = PRO_API_FIRST_MS } = {}) {
   const key = `${wallet}:${pool}`;
   const live = fetcher(wallet, pool).then((d) => { _proDeposits.set(key, d); return d; });
   live.catch((e) => log("pnl_pro_api", `${pool.slice(0, 8)}: ${e.message}`));
   const cached = _proDeposits.get(key);
-  if (!cached) return live.catch(() => ({}));
+  if (!cached) {
+    const late = new Promise((r) => setTimeout(() => r(null), firstMs));
+    return (await Promise.race([live.catch(() => ({})), late])) ?? {};
+  }
   const slow = new Promise((r) => setTimeout(() => r(null), fastMs));
   const first = await Promise.race([live.catch(() => null), slow]);
   return first ?? cached;
@@ -1264,7 +1427,7 @@ export function proRepositionTicks({ cur, spacing, columns, side }) {
  * connection with a slot floor, so the deploy reads the balance after the close.
  * If the close lands but the new deploy fails, `partial` = funds are in the wallet, no position.
  */
-export async function repositionPro({ position_address, pool_address, strategy, pool_name, columns: columnsOverride }) {
+export async function repositionPro({ position_address, pool_address, strategy, pool_name, columns: columnsOverride, amount_raw: wantRaw = null, amount_pct: pct = null }) {
   const conn = getPinnedConnection();
   let st;
   try {
@@ -1284,7 +1447,8 @@ export async function repositionPro({ position_address, pool_address, strategy, 
   const columns = Number(columnsOverride) > 0 ? Math.round(Number(columnsOverride)) : (upper - lower) / sp;
   const strat = isProStrategy(strategy) ? strategy : "spot";
   const quoteSol = st.pool.tokenYMint.toBase58() === SOL_MINT;
-  const plan = { kind: "pro", side, columns, strategy: strat, old_range: [lower, upper], quote_sol: quoteSol };
+  const want = wantRaw == null ? null : BigInt(wantRaw);
+  const plan = { kind: "pro", side, columns, strategy: strat, old_range: [lower, upper], quote_sol: quoteSol, amount_raw: want, amount_pct: pct };
   if (process.env.DRY_RUN === "true") return { success: true, dry_run: true, plan };
 
   const wallet = getActiveKeypair();
@@ -1297,11 +1461,13 @@ export async function repositionPro({ position_address, pool_address, strategy, 
   if (!close.success) return { success: false, error: `Exit gagal: ${close.error}`, plan };
   const after = await walletAmounts(conn, me, st);
   // Quote side: SOL in lamports (keep rent + fees free), any other quote (USDC, ...) by token balance.
-  let amount = side === "x" ? after.x - before.x : after.y - before.y;
-  if (side === "y" && quoteSol) {
-    const free = after.lamports - RENT_RESERVE - 40_000_000n; // ~0.04 SOL for the new NFT/slots
-    if (amount > free) amount = free;
+  const got = side === "x" ? after.x - before.x : after.y - before.y;
+  const free = side === "x" ? after.x : quoteSol ? after.lamports - RENT_RESERVE - 40_000_000n : after.y; // ~0.04 SOL for the new NFT/slots
+  const pick = repositionAmount({ got, want, free, pct, fmt: (v) => (side === "y" && quoteSol ? `${Number(v) / 1e9} SOL` : String(v)) });
+  if (pick.error) {
+    return { success: false, partial: true, error: `Posisi lama sudah ditutup, tapi ${pick.error}. Aset ada di wallet.`, close_txs: close.close_txs, plan };
   }
+  const amount = pick.amount;
   if (amount <= 0n) {
     return { success: false, partial: true, error: "Posisi lama sudah ditutup, tapi saldo hasil exit tidak terbaca. Aset ada di wallet.", close_txs: close.close_txs, plan };
   }
