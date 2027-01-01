@@ -233,3 +233,16 @@ test("PnL card shows the pool kind pill: DLMM or DLMM PRO", async () => {
   const pro = await pos.cardData({ ...P, in_range: true, kind: "pro" }, { unit: "usd", candles: [] });
   assert.equal(pro.kindLabel, "DLMM PRO");
 });
+
+test("exit result is one caption under the card: name, Nilai, PnL, short tx link, sell lines", () => {
+  const p = { ...P, in_range: true, total_value_true_usd: 435.12, pnl_true_usd: -0.26, pnl_pct: -0.06 };
+  const c = pos.exitCaption(p, { sell: true, txs: ["SIG1"], sold: ["Tidak ada token posisi yang perlu dijual."] });
+  const lines = c.split("\n");
+  assert.match(lines[0], /^✅ <b>Exit &amp; Sell selesai<\/b> · /);
+  assert.equal(lines[1], "────────────");
+  assert.match(c, /Nilai     <b>\$435\.12<\/b>/);
+  assert.match(c, /PnL       <b>-\$0\.26 \(-0\.06%\)<\/b>/);
+  assert.match(c, /Tx: <a href="https:\/\/solscan\.io\/tx\/SIG1">tx<\/a>/);
+  assert.equal(lines.at(-1), "Tidak ada token posisi yang perlu dijual.");
+  assert.match(pos.exitCaption(p, {}), /^✅ <b>Posisi ditutup<\/b>/);
+});

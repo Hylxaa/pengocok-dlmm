@@ -1,5 +1,5 @@
 // 📊 Positions: compact list + per-position detail card (opened by the bot or manually on Meteora).
-import { sendMessage, sendMessageWithButtons, sendHtmlWithButtons, editHtmlWithButtons, sendPhoto, deleteMessage } from "../telegram.js";
+import { sendMessage, sendMessageWithButtons, sendHtmlWithButtons, editHtmlWithButtons, sendPhoto, sendPhotoHtml, deleteMessage } from "../telegram.js";
 import { renderPnlCard, durationSince, fetchCandles, priceAt } from "./pnl-card.js";
 import { claimFees, closePosition, repositionClassic } from "../engine/dlmm.js";
 import { claimFeesPro, closePositionPro, repositionPro } from "../engine/dlmmPro.js";
@@ -481,9 +481,10 @@ async function doExit(msg, a, sell) {
     fees_usd: claimedUsd(p) + feesUsd(p), opened_at: p.opened_at || null, closed_at: new Date().toISOString(),
   });
   const autoCard = loadSettings().autoPnlCard !== false;
+  // The card is rendered while the sell runs; card + result go out as ONE message (photo + caption).
   const cardPromise = autoCard
-    ? sendCard(p, "POSISI DITUTUP", { exit: true, exitLabel: sell ? "EXIT & SELL" : "MANUAL EXIT" })
-    : Promise.resolve(false);
+    ? cardData(p, { exit: true, exitLabel: sell ? "EXIT & SELL" : "MANUAL EXIT" }).then(renderPnlCard).catch((e) => { log("card_warn", `PnL card gagal: ${e.message}`); return null; })
+    : Promise.resolve(null);
   let sold = [];
   if (sell && res.already_closed) {
     sold = ["Posisi sudah tertutup sebelumnya, tidak ada token yang dijual."];
@@ -491,15 +492,36 @@ async function doExit(msg, a, sell) {
     await editHtmlWithButtons("⏳ Posisi ditutup, jual token ke SOL…", msg.messageId, []).catch(() => null);
     sold = await sellExited(p, mint, before);
   }
-  const cardSent = await cardPromise;
+  const png = await cardPromise;
   getSession().data.posList = null; // list is stale after an exit; other session state stays
-  return sendHtmlWithButtons([
-    sell ? "✅ <b>EXIT &amp; SELL SELESAI</b>" : "✅ <b>EXIT SELESAI</b>",
-    cardSent ? null : (() => { const u = unitView(p, currentUnit()); return `PnL: ${esc(u.pnl)} (${esc(signedPct(u.pct))})`; })(),
-    `Posisi: ${shortAddr(p.position)} (${esc(positionName(p))})${res.already_closed ? " · sudah tertutup on-chain" : ""}`,
-    txLine([...(res.claim_txs || []), ...(res.close_txs || [])]),
+  const text = exitCaption(p, { sell, alreadyClosed: res.already_closed, txs: [...(res.claim_txs || []), ...(res.close_txs || [])], sold });
+  const kb = [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW];
+  if (png && (await sendPhotoHtml(png, text, kb))) {
+    await deleteMessage(msg.messageId).catch(() => null);
+    return null;
+  }
+  return sendHtmlWithButtons(text, kb);
+}
+
+/**
+ * Exit result under the PnL card (same look as the EVM close card):
+ *   ✅ Exit & Sell selesai · free-SOL
+ *   ────────────
+ *   Nilai     $435.12
+ *   PnL       -$0.26 (-0.06%)
+ *   Tx: tx
+ *   + sell result lines
+ */
+export function exitCaption(p, { sell = false, alreadyClosed = false, txs = [], sold = [] } = {}) {
+  const u = unitView(p, currentUnit());
+  return [
+    `✅ <b>${sell ? "Exit &amp; Sell selesai" : "Posisi ditutup"}</b> · ${esc(positionName(p))}${alreadyClosed ? " (sudah tertutup on-chain)" : ""}`,
+    "────────────",
+    `Nilai     <b>${esc(u.value)}</b>`,
+    `PnL       <b>${esc(u.pnl)} (${esc(signedPct(u.pct))})</b>`,
+    txLine(txs),
     ...sold,
-  ].filter(Boolean).join("\n"), [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
+  ].filter(Boolean).join("\n");
 }
 
 async function onCard(msg, a) {

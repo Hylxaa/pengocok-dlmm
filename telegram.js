@@ -172,6 +172,28 @@ export async function sendPhoto(pngBuffer, caption = "") {
   }
 }
 
+// Photo + HTML caption + buttons in ONE message (exit card with the exit result under it).
+export async function sendPhotoHtml(pngBuffer, html, inlineKeyboard = [], filename = "pnl-card.png") {
+  if (!TOKEN || !chatId || !pngBuffer) return null;
+  try {
+    const form = new FormData();
+    form.append("chat_id", String(chatId));
+    form.append("caption", String(html).slice(0, 1024));
+    form.append("parse_mode", "HTML");
+    if (inlineKeyboard.length) form.append("reply_markup", JSON.stringify({ inline_keyboard: inlineKeyboard }));
+    form.append("photo", new Blob([pngBuffer], { type: "image/png" }), filename);
+    const res = await fetchTgRetry(`${BASE}/sendPhoto`, { method: "POST", body: form }, "sendPhoto");
+    if (!res.ok) {
+      log("telegram_error", `sendPhoto ${res.status}: ${(await res.text()).slice(0, 200)}`);
+      return null;
+    }
+    return await res.json();
+  } catch (e) {
+    log("telegram_error", `sendPhoto failed: ${e.message}`);
+    return null;
+  }
+}
+
 // Photo with an inline keyboard (pool picker card).
 export async function sendPhotoWithButtons(pngBuffer, caption, inlineKeyboard, filename = "card.png") {
   if (!TOKEN || !chatId || !pngBuffer) return null;

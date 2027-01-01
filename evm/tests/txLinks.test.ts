@@ -36,12 +36,12 @@ describe('short tx links (EVM result messages)', () => {
     });
     assert.equal(
       c,
-      '✅ <b>Ladder ditutup</b> · 3 rung\n────────────────────\n' +
+      '✅ <b>Ladder ditutup</b> · 3 rung\n────────────\n' +
         'Diterima  <b>238.119499 USDC + 204888.105888 GOOSE</b>\nNilai     <b>$296.76</b>\n' +
         'Tx: <a href="https://basescan.org/tx/0xa">tx</a>',
     );
     assert(!/Cara|Bukti/.test(c));
     const single = closeCaption({ rungs: 1, tokenId: '42', valueUsd: null, txUrls: [] });
-    assert.equal(single, '✅ <b>Posisi ditutup</b> · #42\n────────────────────');
+    assert.equal(single, '✅ <b>Posisi ditutup</b> · #42\n────────────');
   });
 });

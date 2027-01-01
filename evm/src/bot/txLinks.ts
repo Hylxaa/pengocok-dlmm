@@ -24,7 +24,7 @@ export function txLineHtml(urls: Array<string | null | undefined>): string | nul
 /**
  * Caption under a close card (same look as the card bots bos uses):
  *   ✅ Ladder ditutup · 3 rung / ✅ Posisi ditutup · #123
- *   ────────────────────
+ *   ────────────
  *   Diterima  238.119499 USDC + 204888.105888 GOOSE
  *   Nilai     $296.76
  *   Tx: tx
@@ -40,7 +40,7 @@ export function closeCaption(p: {
   const head = p.rungs > 1 ? `✅ <b>Ladder ditutup</b> · ${p.rungs} rung` : `✅ <b>Posisi ditutup</b> · #${escHtml(p.tokenId)}`;
   return [
     head,
-    '────────────────────',
+    '────────────',
     p.received ? `Diterima  <b>${escHtml(p.received)}</b>` : null,
     p.valueUsd ? `Nilai     <b>${escHtml(p.valueUsd)}</b>` : null,
     txLineHtml([...new Set(p.txUrls.filter(Boolean))]),
