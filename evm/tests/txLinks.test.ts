@@ -4,12 +4,9 @@ import { txA, txLineHtml, txStepsHtml, escHtml, closeCaption } from '../src/bot/
 import { formatAggregatedResult } from '../src/chain/aggregate.js';
 
 describe('short tx links (EVM result messages)', () => {
-  it('one tx = "Tx: tx", several = "tx 1 · tx 2", none = null', () => {
+  it('one short link per action (the last tx), none = null', () => {
     assert.equal(txLineHtml(['https://basescan.org/tx/0xa']), 'Tx: <a href="https://basescan.org/tx/0xa">tx</a>');
-    assert.equal(
-      txLineHtml(['https://x/tx/1', null, 'https://x/tx/2']),
-      'Tx: <a href="https://x/tx/1">tx 1</a> · <a href="https://x/tx/2">tx 2</a>',
-    );
+    assert.equal(txLineHtml(['https://x/tx/1', null, 'https://x/tx/2']), 'Tx: <a href="https://x/tx/2">tx</a>');
     assert.equal(txLineHtml([]), null);
   });
   it('escapes labels and urls for HTML parse mode', () => {

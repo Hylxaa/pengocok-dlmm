@@ -225,12 +225,14 @@ test("flip leftover: price one bin up while the add lands leaves ~1 bin step in 
 test("flip result: tx as short links, name escaped, auto notif gets 📊 Positions", async () => {
   const { resultText } = await import("../bot/flip-menu.js");
   const ok = resultText("A<B-SOL", "token", "spot", { success: true, range: [1, 5], activeBin: 3, remove_txs: ["R1"], add_txs: ["D1", "D2"] });
-  assert.match(ok, /Withdraw &amp; Add · A&lt;B-SOL/);
-  assert.match(ok, /Tx: <a href="https:\/\/solscan\.io\/tx\/R1">tx 1<\/a> · <a href="https:\/\/solscan\.io\/tx\/D1">tx 2<\/a> · <a href="https:\/\/solscan\.io\/tx\/D2">tx 3<\/a>$/);
+  assert.match(ok, /^✅ Withdraw &amp; Add success · A&lt;B-SOL\n/);
+  // one link per step: withdraw (last remove tx) · add (last add tx)
+  assert.match(ok, /\nTx: <a href="https:\/\/solscan\.io\/tx\/R1">withdraw<\/a> · <a href="https:\/\/solscan\.io\/tx\/D2">add<\/a>$/);
+  assert.equal(ok.match(/<a /g).length, 2);
   assert(!/^https:/m.test(ok), "no bare URL line");
   const part = resultText("X", "sol", "spot", { success: false, partial: true, error: "a<b", remove_txs: ["R1"] });
   assert.match(part, /add gagal: a&lt;b/);
-  assert.match(part, /Tx: <a href="https:\/\/solscan\.io\/tx\/R1">tx<\/a>/);
+  assert.match(part, /Tx: <a href="https:\/\/solscan\.io\/tx\/R1">withdraw<\/a>/);
 });
 
 test("flip re-add covers the whole side of the position (no empty bins at the edge)", () => {

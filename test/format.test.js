@@ -26,7 +26,8 @@ test("txLine: tx links are short labels, not full Solscan URLs", async () => {
   const { txLine, txLink } = await import("../bot/format.js");
   assert.equal(txLink("SIG1"), '<a href="https://solscan.io/tx/SIG1">tx</a>');
   assert.equal(txLine(["SIG1"]), 'Tx: <a href="https://solscan.io/tx/SIG1">tx</a>');
-  assert.equal(txLine(["A", "B", "C"]), 'Tx: <a href="https://solscan.io/tx/A">tx 1</a> · <a href="https://solscan.io/tx/B">tx 2</a> · <a href="https://solscan.io/tx/C">tx 3</a>');
+  // an action split into several txs still shows ONE link: the last tx (it finished the action)
+  assert.equal(txLine(["A", "B", "C"]), 'Tx: <a href="https://solscan.io/tx/C">tx</a>');
   assert.equal(txLine([]), null);
   assert.equal(txLine(undefined), null);
   assert.equal(txLine([null, "X"]), 'Tx: <a href="https://solscan.io/tx/X">tx</a>');

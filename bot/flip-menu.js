@@ -6,7 +6,7 @@ import { activeAddress, getKeypairFor } from "../wallets.js";
 import { getResume, saveResume, clearResume } from "./flip-resume.js";
 import { getAutoCfg, setAutoCfg, removeAutoCfg, listEnabled, sidesFor, shouldFlip, moveSteps, priceMovePct, BIN_MOVE_CHOICES, MOVE_PCT_CHOICES } from "../auto-flip.js";
 import { findPosition, updatedAt } from "./positions.js";
-import { txLine, strategyLabel } from "./format.js";
+import { txSteps, txLine, strategyLabel } from "./format.js";
 import { strategyChoices, resolveStrategy, codeOf, chunk } from "./custom-strat.js";
 import { log } from "../logger.js";
 
@@ -113,16 +113,17 @@ export function resultText(name, side, strategy, res) {
   if (res.skipped) return `ℹ️ ${esc(res.reason)}`;
   if (!res.success) {
     return res.partial
-      ? [`⚠️ Withdraw berhasil tapi add gagal: ${esc(res.error)}`, `Aset ${side === "token" ? "token" : "SOL"} ada di wallet, posisi tetap terbuka.`, txLine(res.remove_txs)].filter(Boolean).join("\n")
+      ? [`⚠️ Withdraw berhasil tapi add gagal: ${esc(res.error)}`, `Aset ${side === "token" ? "token" : "SOL"} ada di wallet, posisi tetap terbuka.`, txSteps([["withdraw", res.remove_txs]])].filter(Boolean).join("\n")
       : `❌ Withdraw &amp; Add gagal: ${esc(res.error)}`;
   }
   return [
-    `✅ Withdraw &amp; Add · ${esc(name)}`,
+    `✅ Withdraw &amp; Add success · ${esc(name)}`,
+    "────────────",
+    `Side      <b>${side === "token" ? "Token" : "SOL"} → ${STRAT_LABEL[strategy]}</b>`,
     pro
-      ? `${side === "token" ? "Token" : "SOL"} → ${STRAT_LABEL[strategy]} · ticks ${res.range[0]} … ${res.range[1]} (${res.ranges} range)`
-      : `${side === "token" ? "Token" : "SOL"} → ${STRAT_LABEL[strategy]} · bins ${res.range[0]} … ${res.range[1]}`,
-    pro ? `Tick aktif: ${res.activeTick}` : `Bin aktif: ${res.activeBin}`,
-    txLine([...res.remove_txs, ...res.add_txs]),
+      ? `Ticks     <b>${res.range[0]} → ${res.range[1]}</b> (${res.ranges} range · active ${res.activeTick})`
+      : `Bins      <b>${res.range[0]} → ${res.range[1]}</b> (active ${res.activeBin})`,
+    txSteps([["withdraw", res.remove_txs], ["add", res.add_txs]]),
   ].filter(Boolean).join("\n");
 }
 
@@ -157,7 +158,7 @@ async function runReadd(msg, addr) {
       // Auto was switched off only because of this half-done flip: switch it back on.
       const reAuto = rec.auto && cfg.wallet;
       if (cfg.enabled || reAuto) setAutoCfg(addr, { enabled: true, anchors: { ...(cfg.anchors || {}), [rec.side]: res.activeBin }, lastErrorAt: 0 });
-      const text = resultText(rec.name, rec.side, rec.strategy, res).replace(/^✅ Withdraw &amp; Add/, "<b>✅ Add ulang berhasil</b>") + (reAuto ? "\nAuto Withdraw &amp; Add nyala lagi." : "");
+      const text = resultText(rec.name, rec.side, rec.strategy, res).replace(/^✅ Withdraw &amp; Add success/, "✅ <b>Re-add success</b>") + (reAuto ? "\nAuto Withdraw &amp; Add nyala lagi." : "");
       return sendHtmlWithButtons(text, [[{ text: "📊 Positions", callback_data: "pos" }]]);
     }
     if (res.position_missing) {
@@ -189,7 +190,7 @@ async function runManual(msg, arg) {
     }
     if (res.success && !res.skipped) clearResume(addr);
     const resumable = rememberPartial(addr, res, { pool: p.pool, kind: p.kind === "pro" ? "pro" : "dlmm", side, strategy, wallet: activeAddress(), name: nameOf(p) });
-    return sendHtmlWithButtons(resultText(nameOf(p), side, strategy, res).replace(/^(✅ Withdraw &amp; Add)/, "<b>$1</b>"),
+    return sendHtmlWithButtons(resultText(nameOf(p), side, strategy, res).replace(/^✅ (Withdraw &amp; Add success)/, "✅ <b>$1</b>"),
       resumable ? readdRows(addr) : [[{ text: "📊 Positions", callback_data: "pos" }]]);
   } finally {
     busy.delete(addr);

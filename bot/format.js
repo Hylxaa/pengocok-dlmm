@@ -23,7 +23,6 @@ export const solscanAccount = (addr) => `https://solscan.io/account/${addr}`;
 const escAttr = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 /** HTML link with a short label instead of the full Solscan URL. */
 export const txLink = (sig, label = "tx") => `<a href="${escAttr(solscanTx(sig))}">${escAttr(label)}</a>`;
-/** One HTML line for every tx of an action: "Tx: tx" or "Tx: tx 1 · tx 2 · tx 3". null when none. */
 /**
  * One tidy tx line for a multi-step action: each step gets ONE short link (its last tx).
  *   txSteps([["exit", [sig1, sig2]], ["sell", sig3]]) -> "Tx: exit · sell"
@@ -36,10 +35,13 @@ export function txSteps(steps) {
   return parts.length ? `Tx: ${parts.join(" · ")}` : null;
 }
 
+/**
+ * One short link for an action, even when it took several txs (the SDK splits big actions):
+ * the last tx is the one that finished it. "Tx: tx". null when none.
+ */
 export function txLine(sigs) {
-  const list = (sigs || []).filter(Boolean);
-  if (!list.length) return null;
-  return `Tx: ${list.length === 1 ? txLink(list[0]) : list.map((s, i) => txLink(s, `tx ${i + 1}`)).join(" · ")}`;
+  const last = (sigs || []).filter(Boolean).at(-1);
+  return last ? `Tx: ${txLink(last)}` : null;
 }
 
 const STRATEGY_LABELS = { spot: "Spot", bid_ask: "Bid-Ask", curve: "Curve", wave: "Wave" };

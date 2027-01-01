@@ -4,7 +4,7 @@ import { getWalletBalances } from "../engine/wallet.js";
 import { loadSettings, saveSettings, addPosition } from "../store.js";
 import { getSession, resetSession, resetSession as resetSessionNow } from "./session.js";
 import config from "../config.js";
-import { fmtNum, fmtUsd, shortAddr, txLine, strategyLabel } from "./format.js";
+import { txSteps, fmtNum, fmtUsd, shortAddr, txLine, strategyLabel } from "./format.js";
 import { feeModeLabel } from "./pool-card.js";
 import { getActiveColumnPro, deployPositionPro } from "../engine/dlmmPro.js";
 import { log } from "../logger.js";
@@ -592,14 +592,14 @@ async function onConfirm(msg, _arg, mainMenu) {
   });
   resetSession();
   await sendHtmlWithButtons([
-    "✅ <b>DEPLOY SUKSES</b>",
-    `Pool: ${esc(res.pool_name || d.pool.name)}${pro ? " · DLMM Pro" : ""}`,
-    `Posisi: <code>${res.position}</code>`,
+    `✅ <b>Deploy success</b> · ${esc(res.pool_name || d.pool.name)}${pro ? " · DLMM Pro" : ""}`,
+    "────────────",
+    `Position  <code>${res.position}</code>`,
     pro
-      ? `Ticks: ${res.ticks[0]} → ${res.ticks[1]} · ${res.ranges} range · ≈ -${fmtNum(res.downside_pct, 1)}%`
-      : `Bins: ${res.bin_range.min} → ${res.bin_range.max} (aktif ${res.bin_range.active})`,
-    `Harga: ${fmtNum(res.price_range.min, 10)} → ${fmtNum(res.price_range.max, 10)}`,
-    txLine(res.txs),
+      ? `Ticks     <b>${res.ticks[0]} → ${res.ticks[1]}</b> · ${res.ranges} range · ≈ -${fmtNum(res.downside_pct, 1)}%`
+      : `Bins      <b>${res.bin_range.min} → ${res.bin_range.max}</b> (active ${res.bin_range.active})`,
+    `Price     <b>${fmtNum(res.price_range.min, 10)} → ${fmtNum(res.price_range.max, 10)}</b>`,
+    txSteps([["deploy", res.txs]]),
   ].filter(Boolean).join("\n"), [[{ text: "📊 Positions", callback_data: "pos" }]]);
   return mainMenu();
 }

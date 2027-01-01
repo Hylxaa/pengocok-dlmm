@@ -293,8 +293,21 @@ const backTo = (a) => [{ text: "❌ Batal", callback_data: `pos:v:${a}` }];
 async function confirmClaim(msg, a) {
   const p = await findPosition(a);
   if (!p) return showPositions(msg.messageId);
-  return editHtmlWithButtons(`💸 Claim fees <b>${esc(positionName(p))}</b>?\nUnclaimed: <b>${fmtUsd(feesUsd(p))}</b>\nClaim & Sell: fee token langsung di-swap ke SOL (cuma hasil claim, token lain di wallet gak disentuh).\nOnly Claim: fee masuk wallet, gak di-swap.`, msg.messageId,
+  return editHtmlWithButtons(claimPrompt(p), msg.messageId,
     [[{ text: "✅ Claim & Sell", callback_data: `pos:cs:${a}` }, { text: "Only Claim", callback_data: `pos:cg:${a}` }], backTo(a)]);
+}
+
+/** Claim confirm, short and to the point. */
+export function claimPrompt(p) {
+  const u = unitView(p, currentUnit());
+  return [
+    `💸 <b>Claim fees</b> · ${esc(positionName(p))}`,
+    "────────────",
+    `Unclaimed <b>${esc(u.fees)}</b> (${esc(u.feesAlt)})`,
+    "",
+    "<b>Claim &amp; Sell</b> · claim, swap fee token → SOL",
+    "<b>Only Claim</b> · claim ke wallet",
+  ].join("\n");
 }
 
 /** Raw balance of `mint` in the active wallet (all token accounts). */
@@ -523,6 +536,24 @@ async function doExit(msg, a, sell) {
     return null;
   }
   return sendHtmlWithButtons(text, kb);
+}
+
+/**
+ * Reposition result:
+ *   ✅ Reposition success · free-SOL
+ *   ────────────
+ *   Side      SOL · below price
+ *   Position  <code>92ed…</code>
+ *   Tx: exit · deploy
+ */
+export function repositionText(p, res) {
+  return [
+    `✅ <b>Reposition success</b> · ${esc(positionName(p))}`,
+    "────────────",
+    `Side      <b>${res.side === "y" ? `${esc(quoteSymbol(p))} · below price` : "Token · above price"}</b>`,
+    `Position  <code>${res.position}</code>`,
+    txSteps([["exit", res.close_txs], ["deploy", res.deploy?.txs]]),
+  ].filter(Boolean).join("\n");
 }
 
 /**
@@ -855,7 +886,7 @@ async function doReposition(msg, a) {
         // The old position is gone: forget it like an exit.
         removePosition(p.position); removeAutoCfg(p.position); forgetWatched(p.position);
         const tail = res.uncertain ? "Cek 📊 Positions sebelum coba lagi." : "Aset hasil exit ada di wallet, belum ada posisi baru.";
-        return sendHtmlWithButtons([`⚠️ Posisi lama sudah ditutup, tapi posisi baru gagal dibuka: ${esc(res.error)}`, tail, txLine(oldTxs)].filter(Boolean).join("\n"), [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
+        return sendHtmlWithButtons([`⚠️ Posisi lama sudah ditutup, tapi posisi baru gagal dibuka: ${esc(res.error)}`, tail, txSteps([["exit", oldTxs]])].filter(Boolean).join("\n"), [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
       }
       return sendMessageWithButtons(`❌ Reposition gagal: ${res.error}`, [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
     }
@@ -867,12 +898,7 @@ async function doReposition(msg, a) {
       min_bin: d.bin_range.min, max_bin: d.bin_range.max, opened_at: new Date().toISOString(), alerted: false,
     });
     getSession().data.posList = null;
-    return sendHtmlWithButtons([
-      `✅ <b>Reposition ${esc(positionName(p))}</b>`,
-      res.side === "y" ? `${esc(quoteSymbol(p))} dipasang lagi di bawah harga.` : "Token dipasang lagi di atas harga.",
-      `Posisi baru: <code>${res.position}</code>`,
-      txLine([...oldTxs, ...(d.txs || [])]),
-    ].filter(Boolean).join("\n"), [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
+    return sendHtmlWithButtons(repositionText(p, res), [[{ text: "📊 Positions", callback_data: "pos" }], MENU_ROW]);
   } finally {
     repoBusy.delete(a);
   }

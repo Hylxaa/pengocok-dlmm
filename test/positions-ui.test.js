@@ -270,3 +270,25 @@ test("claim success shows the claimed amount in both units and one short tx link
   assert.equal(tx, 'Tx: <a href="https://solscan.io/tx/SIGLAST">claim</a> · <a href="https://solscan.io/tx/SIGSELL">sell</a>');
   assert.equal(pos.claimLines(p, "SIGLAST")[3], 'Tx: <a href="https://solscan.io/tx/SIGLAST">claim</a>');
 });
+
+test("reposition result: success title, side, new position, ONE tx line (exit · deploy)", () => {
+  const res = { side: "y", position: "NEWPOS", close_txs: ["C1", "C2", "C3"], deploy: { txs: ["D1", "D2"] } };
+  const t = pos.repositionText({ ...P, pool_name: "free-SOL" }, res);
+  const lines = t.split("\n");
+  assert.equal(lines[0], "✅ <b>Reposition success</b> · free-SOL");
+  assert.match(t, /Side      <b>SOL · below price<\/b>/);
+  assert.match(t, /Position  <code>NEWPOS<\/code>/);
+  assert.equal(lines.at(-1), 'Tx: <a href="https://solscan.io/tx/C3">exit</a> · <a href="https://solscan.io/tx/D2">deploy</a>');
+  assert.equal(t.match(/<a /g).length, 2);
+  assert.match(pos.repositionText(P, { side: "x", position: "N", close_txs: ["C"], deploy: { txs: ["D"] } }), /Token · above price/);
+});
+
+test("claim prompt is short: unclaimed in both units, one line per button", () => {
+  const t = pos.claimPrompt({ ...P, unclaimed_fees_true_usd: 1.04, unclaimed_fees_sol: 0.007 });
+  assert.match(t, /^💸 <b>Claim fees<\/b> · /);
+  assert.match(t, /Unclaimed <b>\$1\.04<\/b> \(0\.007\d* SOL\)/);
+  assert.match(t, /<b>Claim &amp; Sell<\/b> · claim, swap fee token → SOL/);
+  assert.match(t, /<b>Only Claim<\/b> · claim ke wallet/);
+  assert.doesNotMatch(t, /gak disentuh|gak di-swap|langsung/);
+});
+

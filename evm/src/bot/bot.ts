@@ -1075,11 +1075,11 @@ export function createBot(): Bot {
       getSession(ctx.from!.id).chainId = s.chainId;
 
       await ctx.reply(
-        `✅ Created v4 pool + minted <b>${escHtml(name)} #${result.tokenId}</b>\n` +
+        `✅ <b>Pool created + deploy success</b> · ${escHtml(name)} #${result.tokenId}\n` +
           `Fee ${(feeUsed / 10_000).toFixed(feeUsed % 100 === 0 ? 2 : 3)}% · init ~1% below market\n` +
           `Range: ${escHtml(compact)}\n` +
           `Deposited ~${formatUnits(result.depositAmount, depMeta.decimals)} ${escHtml(depMeta.symbol)} (${formatUsd(depUsd)})\n` +
-          `${txLineHtml([result.txLink])} · ${txA(uniLink, 'Uniswap')}`,
+          `${txLineHtml([result.txLink])}`,
         { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup: new InlineKeyboard().text('📊 Positions', 'evm:pos') },
       );
     } catch (e) {
@@ -2638,8 +2638,8 @@ export function createBot(): Bot {
       resetFlow(ctx.from!.id);
       getSession(ctx.from!.id).chainId = chainId;
       await ctx.reply(
-        `✅ <b>${escapeHtmlBot(r.memeSymbol)}</b> · Double side · ${range}\n` +
-          `────────────────────\n` +
+        `✅ <b>Deploy success</b> · ${escapeHtmlBot(r.memeSymbol)} · Double side · ${range}\n` +
+          `────────────\n` +
           `<pre>${escapeHtmlBot(
             [
               `${r.memeSymbol}  ${trimAmt(memeH)}`,
@@ -3143,8 +3143,8 @@ export function createBot(): Bot {
           const totalTxt = total >= 1 ? total.toFixed(6).replace(/\.?0+$/, '') : String(Number(total.toPrecision(6)));
           void depositModeUsed;
           await ctx.reply(
-            `✅ <b>${escapeHtmlBot(name)}</b> · Bid-Ask ${rungs.length} rung\n` +
-              `────────────────────\n` +
+            `✅ <b>Deploy success</b> · ${escapeHtmlBot(name)} · Bid-Ask ${rungs.length} rung\n` +
+              `────────────\n` +
               `<pre>${escapeHtmlBot(table)}</pre>\n` +
               `Modal  <b>${totalTxt} ${escapeHtmlBot(depMeta.symbol)}</b> · ${formatUsd(depUsd)}\n` +
               `${txLineHtml([result.txLink])}` +
@@ -3154,12 +3154,12 @@ export function createBot(): Bot {
           return;
         }
         await ctx.reply(
-          `✅ <b>${escHtml(name)} #${result.tokenId}</b> [${venueTag}]\n` +
+          `✅ <b>Deploy success</b> · ${escHtml(name)} #${result.tokenId} [${venueTag}]\n` +
             escHtml(prepBlock) +
             wrapLine +
             `Range: ${escHtml(compact)}\n` +
             `Deposited ~${formatUnits(result.depositAmount, depMeta.decimals)} ${escHtml(depMeta.symbol)} (${formatUsd(depUsd)})\n` +
-            `${txLineHtml([result.txLink])} · ${txA(uniLink, venueTag === 'PCS' ? 'PancakeSwap' : 'Uniswap')}`,
+            `${txLineHtml([result.txLink])}`,
           { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup: new InlineKeyboard().text('📊 Positions', 'evm:pos') },
         );
       } catch (postErr) {
@@ -3167,7 +3167,7 @@ export function createBot(): Bot {
         console.error('[mint post-success]', msg);
         // Still confirm success — position is on-chain
         await ctx.reply(
-          `✅ Minted #${result.tokenId} (on-chain OK)\n` +
+          `✅ <b>Deploy success</b> · #${result.tokenId}\n` +
             `${txLineHtml([result.txLink])}\n` +
             `Note: post-mint bookkeeping failed:\n${escHtml(msg.slice(0, 300))}`,
           { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup: new InlineKeyboard().text('📊 Positions', 'evm:pos') },
@@ -3415,8 +3415,10 @@ export function createBot(): Bot {
       if (failed.length === rungs.length) throw new Error(failed.join('; '));
 
       await ctx.reply(
-        `✅ Claimed ${venue} ${tag} · ${formatUsd(feesUsd)}\n` +
-          `${amt0.toFixed(6)} ${escHtml(symbol0)} + ${amt1.toFixed(6)} ${escHtml(symbol1)}\n` +
+        `✅ <b>Claim success</b> · ${escHtml(tag)}\n` +
+          `────────────\n` +
+          `Claimed   <b>${formatUsd(feesUsd)}</b>\n` +
+          `Received  <b>${amt0.toFixed(6)} ${escHtml(symbol0)} + ${amt1.toFixed(6)} ${escHtml(symbol1)}</b>\n` +
           (failed.length ? `⚠️ skipped: ${escHtml(failed.join(', '))}\n` : '') +
           `${txLineHtml(txLinks) ?? ''}`,
         { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup: new InlineKeyboard().text('📊 Positions', 'evm:pos') },
@@ -3672,7 +3674,7 @@ export function createBot(): Bot {
         markClosed(chainId, id.toString(), 'v4');
       }
       await ctx.reply(
-        `✅ Smart close sukses\n` +
+        `✅ <b>Smart close success</b>\n` +
           `+${trimAmt(got)} ${escHtml(plan.keep.symbol)}${plan.keep.usd != null ? ` (~${formatUsd((plan.keep.usd ?? 0) * share)})` : ''}\n` +
           `🗑️ ${trimAmt(plan.forfeit.amountHuman)} ${escHtml(plan.forfeit.symbol)} hangus di pool\n` +
           `${txLineHtml([txUrl(chainId, res.hash)])}`,
@@ -3742,8 +3744,7 @@ export function createBot(): Bot {
         return;
       }
       await ctx.reply(
-        `✅ GMGN sold ${escHtml(symbol)} → ${escHtml(native)}\n` +
-          `mode: ${escHtml(result.mode)}\n` +
+        `✅ <b>Sell success</b> · ${escHtml(symbol)} → ${escHtml(native)}\n` +
           `${txLineHtml([result.txLink])}`,
         { parse_mode: 'HTML', link_preview_options: { is_disabled: true } },
       );
@@ -4000,8 +4001,8 @@ export function createBot(): Bot {
         clearSwapSession(s);
         s.step = 'idle';
         await ctx.reply(
-          `✅ Swapped ${amtIn} ${escHtml(fromSym)} → ${escHtml(toSym)}\n` +
-            `Route: ${escHtml(r.routeLabel)}\n` +
+          `✅ <b>Swap success</b> · ${amtIn} ${escHtml(fromSym)} → ${escHtml(toSym)}\n` +
+            `Route     <b>${escHtml(r.routeLabel)}</b>\n` +
             `${txLineHtml([r.txLink])}`,
           { parse_mode: 'HTML', link_preview_options: { is_disabled: true } },
         );
@@ -4125,7 +4126,7 @@ export function createBot(): Bot {
       // drop from session list
       s.revokeApprovals = list.filter((_, i) => i !== idx);
       await ctx.reply(
-        `✅ Revoked ${escHtml(a.tokenSymbol)} → ${escHtml(a.spenderLabel)}\n${txLineHtml([r.link])}`,
+        `✅ <b>Revoke success</b> · ${escHtml(a.tokenSymbol)} → ${escHtml(a.spenderLabel)}\n${txLineHtml([r.link])}`,
         { parse_mode: 'HTML', link_preview_options: { is_disabled: true } },
       );
       if (s.revokeApprovals.length) {
@@ -7799,7 +7800,7 @@ async function executeWrap(
   const r = await wrapNative(chainId, amount);
   clearWrapSession(getSession(ctx.from!.id));
   await ctx.reply(
-    `✅ Wrapped ${formatUnits(r.amount, 18)} ${c.nativeSymbol} → ${c.wrappedSymbol}\n` +
+    `✅ <b>Wrap success</b> · ${formatUnits(r.amount, 18)} ${c.nativeSymbol} → ${c.wrappedSymbol}\n` +
       `${txLineHtml([txUrl(chainId, r.hash)])}`,
     { parse_mode: 'HTML', link_preview_options: { is_disabled: true } },
   );
@@ -7826,7 +7827,7 @@ async function executeUnwrap(
   const r = await unwrapNative(chainId, amount);
   clearWrapSession(getSession(ctx.from!.id));
   await ctx.reply(
-    `✅ Unwrapped ${formatUnits(r.amount, 18)} ${c.wrappedSymbol} → ${c.nativeSymbol}\n` +
+    `✅ <b>Unwrap success</b> · ${formatUnits(r.amount, 18)} ${c.wrappedSymbol} → ${c.nativeSymbol}\n` +
       `${txLineHtml([txUrl(chainId, r.hash)])}`,
     { parse_mode: 'HTML', link_preview_options: { is_disabled: true } },
   );

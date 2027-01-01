@@ -303,10 +303,11 @@ async function executeClose(
 
     await notifyAll(
       bot,
-      `✅ ${kind.toUpperCase()} closed ${escHtml(label)} · ${formatUsd(withdrawalUsd)}\n` +
-        `${received0.toFixed(6)} ${escHtml(symbol0)} + ${received1.toFixed(6)} ${escHtml(symbol1)}\n` +
-        `${txLineHtml(txLinks) ?? ''}\n` +
-        `<i>(leftover tokens: /tokens if needed)</i>`,
+      `✅ <b>${kind.toUpperCase()} hit · close success</b> · ${escHtml(label)}\n` +
+        `────────────\n` +
+        `Received  <b>${received0.toFixed(6)} ${escHtml(symbol0)} + ${received1.toFixed(6)} ${escHtml(symbol1)}</b>\n` +
+        `Value     <b>${formatUsd(withdrawalUsd)}</b>\n` +
+        `${txLineHtml(txLinks) ?? ''}`,
       true,
     );
   } catch (e) {

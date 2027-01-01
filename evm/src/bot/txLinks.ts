@@ -14,11 +14,10 @@ export function txA(url: string, label = 'tx'): string {
   return `<a href="${escHtml(url)}">${escHtml(label)}</a>`;
 }
 
-/** Every tx of an action on one line. null when there is none. */
+/** One short link for an action, even when it took several txs (the last one finished it). null when none. */
 export function txLineHtml(urls: Array<string | null | undefined>): string | null {
-  const list = urls.filter((u): u is string => Boolean(u));
-  if (!list.length) return null;
-  return `Tx: ${list.length === 1 ? txA(list[0]!) : list.map((u, i) => txA(u, `tx ${i + 1}`)).join(' · ')}`;
+  const last = urls.filter((u): u is string => Boolean(u)).at(-1);
+  return last ? `Tx: ${txA(last)}` : null;
 }
 
 /**
