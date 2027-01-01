@@ -423,6 +423,7 @@ export async function cardData(p, { exit = false, exitLabel, unit = currentUnit(
     feesSol: claimedSol(p) + feesSol(p),
     pair: positionName(p),
     subtitle: isPro(p) ? "DLMM PRO" : null,
+    kindLabel: isPro(p) ? "DLMM PRO" : "DLMM",
     pnlUsd: pnl,
     pnlPct: sol ? pnlPctSol(p) : num(p.pnl_pct),
     depositUsd: basis > 0 ? basis : null,

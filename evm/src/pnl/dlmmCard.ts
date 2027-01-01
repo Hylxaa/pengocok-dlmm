@@ -36,6 +36,8 @@ export type Candle = { t: number; o: number; h: number; l: number; c: number };
 export type EvmCardInput = {
   pair: string;
   subtitle?: string | null;
+  /** chain name shown in a pill at the top center (e.g. BASE) */
+  chain?: string | null;
   quoteSymbol: string;
   pnlUsd: number;
   pnlPct: number | null;
@@ -350,6 +352,12 @@ export async function renderEvmPnlCard(o: EvmCardInput): Promise<Buffer> {
   ctx.fillText('LP POSITION RESULT', 48, 652);
 
   pill(ctx, o.exitLabel, W - 48, 36, { size: 17, alignRight: true, fill: 'rgba(0,0,0,0.2)' });
+  if (o.chain) {
+    // Same pill style as MANUAL EXIT, centered horizontally at the top.
+    ctx.font = `700 17px ${FONT}`;
+    const cw = ctx.measureText(o.chain).width + 17 * 1.6;
+    pill(ctx, o.chain, (W - cw) / 2, 36, { size: 17, fill: 'rgba(0,0,0,0.2)' });
+  }
   drawChart(ctx, 600, 104, 552, 500, o);
   ctx.fillStyle = MUTED;
   ctx.font = `600 16px ${FONT}`;

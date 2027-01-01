@@ -40,7 +40,7 @@ function toggleAutoCard(msg) {
 
 const SAMPLE = {
   pair: "SAMPLE-SOL", depositUsd: 270.5, feesUsd: 3.21,
-  durationText: "1j 12m", strategy: "Bid-Ask", bins: 70, exitLabel: "PREVIEW", inRange: true,
+  durationText: "1j 12m", strategy: "Bid-Ask", bins: 70, exitLabel: "PREVIEW", kindLabel: "DLMM", inRange: true,
   candles: Array.from({ length: 60 }, (_, i) => {
     const b = 1e-5 * (1 + 0.15 * Math.sin(i / 7) + i * 0.004);
     return { t: 1_700_000_000 + i * 60, o: b, c: b * (1 + (i % 3 === 0 ? -0.01 : 0.012)), h: b * 1.02, l: b * 0.985 };

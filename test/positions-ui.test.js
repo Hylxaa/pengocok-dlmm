@@ -226,3 +226,10 @@ test("reposition amount: UI checks the wallet before closing, buttons fit Telegr
   }
   assert.equal(pos.repoAmountRows(A, { amount: { pct: 25 } }, false)[0][1].text, "✅ 25%");
 });
+
+test("PnL card shows the pool kind pill: DLMM or DLMM PRO", async () => {
+  const classic = await pos.cardData({ ...P, in_range: true }, { unit: "usd", candles: [] });
+  assert.equal(classic.kindLabel, "DLMM");
+  const pro = await pos.cardData({ ...P, in_range: true, kind: "pro" }, { unit: "usd", candles: [] });
+  assert.equal(pro.kindLabel, "DLMM PRO");
+});

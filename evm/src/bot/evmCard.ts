@@ -80,6 +80,7 @@ export async function buildEvmPnlCard(params: {
   return renderEvmPnlCard({
     pair: `${orientation.baseSymbol}/${orientation.quoteSymbol}`,
     subtitle: `${head.protocol.toUpperCase()} · ${chainName(chainId)}`,
+    chain: chainName(chainId),
     quoteSymbol: orientation.quoteSymbol,
     pnlUsd: pnl.pnlUsd,
     pnlPct: pnl.pnlPct,

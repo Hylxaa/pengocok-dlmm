@@ -313,6 +313,12 @@ export async function renderPnlCard(o) {
 
   // right side
   pill(ctx, o.exitLabel || "MANUAL EXIT", W - 48, 36, { size: 17, alignRight: true, fill: "rgba(0,0,0,0.2)" });
+  if (o.kindLabel) {
+    // DLMM / DLMM PRO at the top center, same pill style as MANUAL EXIT.
+    ctx.font = `700 17px ${FONT}`;
+    const kw = ctx.measureText(o.kindLabel).width + 17 * 1.6;
+    pill(ctx, o.kindLabel, (W - kw) / 2, 36, { size: 17, fill: "rgba(0,0,0,0.2)" });
+  }
   drawChart(ctx, 600, 104, 552, 500, o);
   ctx.fillStyle = MUTED; ctx.font = `600 16px ${FONT}`;
   const ts = o.closedAt || `${new Date().toISOString().replace("T", " ").slice(0, 16)} UTC`;
