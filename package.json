@@ -6,7 +6,7 @@
   "main": "bot.js",
   "scripts": {
     "start": "node bot.js",
-    "test": "node --test test/ && npm run test:evm",
+    "test": "node --test test/*.test.js && npm run test:evm",
     "test:evm": "node --import tsx --test evm/tests/*.test.ts",
     "typecheck": "tsc -p evm --noEmit",
     "smoke": "node scripts/smoke.js",
