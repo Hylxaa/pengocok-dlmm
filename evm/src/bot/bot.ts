@@ -230,16 +230,7 @@ async function showMintChooserStep(
   const above = isDepositToken0(s.selectedPool, s.depositToken);
   const side = s.lpSide ?? 'quote';
   const hasToken = BigInt(s.tokenBalRaw ?? '0') > 0n;
-  if (hasToken) {
-    const q = s.quoteDepositSymbol ?? 'Deposit';
-    const t = s.tokenSym ?? 'Token';
-    kb.text('🧭 Side', 'noop').row();
-    kb
-      .text(mark(side === 'quote', q), 'mintside:quote')
-      .text(mark(side === 'token', t), 'mintside:token')
-      .text(mark(side === 'double', 'Double'), 'mintside:double')
-      .row();
-  }
+  // Order (bos): Strategy on top, then Amount, then Range; Side (only when the wallet holds the token) last.
   if (side !== 'double') {
     kb.text('🎯 Strategy', 'noop').row();
     kb
@@ -250,22 +241,6 @@ async function showMintChooserStep(
       for (const n of LADDER_CHOICES) kb.text(mark(s.ladderRungs === n, `${n} ladder`), `mintrungs:${n}`);
       kb.row();
     }
-  }
-  kb.text('📐 Range', 'noop').row();
-  if (side === 'double') {
-    // ±% around the price (same distance up and down), or the full range.
-    for (const w of widthPresets) kb.text(mark(s.dsRange === w, `±${w}%`), `mintds:${w}`);
-    kb.row();
-    kb.text(mark(s.dsRange === 100, 'Full range'), 'mintds:100').row();
-  } else {
-    // 4 editable presets, then Max (to the price floor) and ∞ (to the price ceiling).
-    for (const w of widthPresets) {
-      kb.text(mark(s.widthPercent !== 100 && s.rangePick === w, above ? `+${w}%` : `-${w}%`), `mintwidth:${w}`);
-    }
-    kb.row();
-    kb.text(mark(!above && s.widthPercent === 100, 'Max -100%'), 'mintwidth:max');
-    kb.text(mark(above && s.widthPercent === 100, '∞'), 'mintwidth:inf');
-    kb.row();
   }
   if (side === 'quote') {
     kb.text(`💰 Amount ${dep}`, 'noop').row();
@@ -289,6 +264,31 @@ async function showMintChooserStep(
     }
     const fixedTok = s.sizeMode === 'fixed';
     kb.text(mark(fixedTok, fixedTok ? `✏️ ${s.fixedAmountHuman}` : '✏️ Custom'), 'mintsize:custom').row();
+  }
+  kb.text('📐 Range', 'noop').row();
+  // One wide row like the Solana panel: presets, then the open end(s) on the right.
+  if (side === 'double') {
+    // ±% around the price (same distance up and down), or the full range.
+    for (const w of widthPresets) kb.text(mark(s.dsRange === w, `±${w}%`), `mintds:${w}`);
+    kb.text(mark(s.dsRange === 100, 'Full range'), 'mintds:100').row();
+  } else {
+    // 4 editable presets, then Max (to the price floor) and ∞ (to the price ceiling).
+    for (const w of widthPresets) {
+      kb.text(mark(s.widthPercent !== 100 && s.rangePick === w, above ? `+${w}%` : `-${w}%`), `mintwidth:${w}`);
+    }
+    kb.text(mark(!above && s.widthPercent === 100, 'Max -100%'), 'mintwidth:max');
+    kb.text(mark(above && s.widthPercent === 100, '∞'), 'mintwidth:inf');
+    kb.row();
+  }
+  if (hasToken) {
+    const q = s.quoteDepositSymbol ?? 'Deposit';
+    const t = s.tokenSym ?? 'Token';
+    kb.text('🧭 Side', 'noop').row();
+    kb
+      .text(mark(side === 'quote', q), 'mintside:quote')
+      .text(mark(side === 'token', t), 'mintside:token')
+      .text(mark(side === 'double', 'Double'), 'mintside:double')
+      .row();
   }
   kb.text('⚙️ Preset amount & range', 'mint:presets').row();
   kb.text('⬅️ Pools', 'mint:backpools').text('📋 Preview →', 'mint:preview');
