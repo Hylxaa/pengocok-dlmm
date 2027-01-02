@@ -3,7 +3,7 @@ import { log } from "./logger.js";
 import {
   startPolling, sendMessage, sendMessageWithButtons,
   editMessageWithButtons, answerCallbackQuery, deleteMessage,
-  sendHtmlWithReplyKeyboard, HOME_LABEL, POSITIONS_LABEL, setPreRoute,
+  sendHtmlWithReplyKeyboard, HOME_LABEL, POSITIONS_LABEL, SETTINGS_LABEL, setPreRoute,
 } from "./telegram.js";
 import { hubEnabled, routeUpdate, getMode, setMode, forwardToEvm, setEvmEngine, HUB_BUTTONS, HUB_TEXT, replyKeyboard } from "./bot/hub.js";
 import { startEvmEngine } from "./pulse-evm.js";
@@ -41,10 +41,16 @@ const MENU_BUTTONS = [
   [{ text: "⚙️ Settings", callback_data: "set" }],
 ];
 // Pulse LP: one bot for Solana + EVM. The Solana menu gets a way to the EVM engine.
-const menuButtons = () => (hubEnabled() ? [...MENU_BUTTONS, [{ text: "🔀 Switch ke ⟠ EVM", callback_data: "hub:tog" }]] : MENU_BUTTONS);
+// Multi-user: the admin's worker (PULSE_ADMIN=1) also shows 👥 Access (handled by the gateway).
+const ADMIN_ROW = process.env.PULSE_ADMIN === "1" ? [[{ text: "👥 Access", callback_data: "acc" }]] : [];
+const menuButtons = () => [
+  ...MENU_BUTTONS,
+  ...(hubEnabled() ? [[{ text: "🔀 Switch ke ⟠ EVM", callback_data: "hub:tog" }]] : []),
+  ...ADMIN_ROW,
+];
 
 // Shows the persistent 🏠 Home / 📊 Positions keyboard under the chat input.
-async function installReplyKeyboard(text = "⌨️ Shortcut 🏠 Home dan 📊 Positions aktif di bawah kolom chat.") {
+async function installReplyKeyboard(text = "⌨️ Shortcut 🏠 Home, 📊 Positions dan ⚙️ Settings aktif di bawah kolom chat.") {
   return hubEnabled() ? sendHtmlWithReplyKeyboard(text, replyKeyboard(getMode())) : sendHtmlWithReplyKeyboard(text);
 }
 
@@ -202,6 +208,7 @@ async function onMessage(msg) {
     const text = (msg.text || "").trim();
     // Taps on the keyboard under the chat input.
     if (text === HOME_LABEL) return await mainMenu();
+    if (text === SETTINGS_LABEL) { resetSession(); return await commandHandlers["/settings"](msg); }
     if (text === POSITIONS_LABEL) {
       if (!walletConfigured()) return await sendMessage(WALLET_REQUIRED);
       resetSession();

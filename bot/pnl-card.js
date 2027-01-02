@@ -1,4 +1,4 @@
-// PnL result card (1200x675) modelled on the "Pure DLMM Bot" card:
+// PnL result card (1200x675), "PULSE LP" layout:
 // left: brand, pair, big PnL, stats grid; right: exit badge + price chart with entry/exit.
 // Background: user image from Settings (STORE_DIR/card-bg.*), else win.png/lose.png.
 import fs from "node:fs";
@@ -14,9 +14,13 @@ function ensureFonts() {
   if (_fontReady) return;
   const p = path.join(ROOT, "fonts", "Oxanium-VariableFont.ttf");
   try { if (fs.existsSync(p)) GlobalFonts.registerFromPath(p, "Oxanium"); } catch {}
+  for (const [f] of [["Regular", 400], ["Medium", 500], ["Semibold", 600], ["Bold", 700], ["Black", 900]]) {
+    const fp = path.join(ROOT, "fonts", `Lato-${f}.ttf`);
+    try { if (fs.existsSync(fp)) GlobalFonts.registerFromPath(fp, "PulseSans"); } catch {}
+  }
   _fontReady = true;
 }
-const FONT = "Oxanium, 'DejaVu Sans', sans-serif";
+const FONT = "PulseSans, Oxanium, 'DejaVu Sans', sans-serif";
 
 const W = 1200, H = 675;
 const GREEN = "#4FE3B0";
@@ -117,24 +121,24 @@ function fitFont(ctx, text, weight, size, maxW, min = 40) {
   return s;
 }
 
-function drawChart(ctx, x, y, w, h, { candles, entryTime, exitTime, entryPrice, exitPrice, inRange, rangeLow, rangeHigh }) {
-  roundRect(ctx, x, y, w, h, 22);
-  ctx.fillStyle = "rgba(12,16,26,0.62)";
+function drawChart(ctx, x, y, w, h, { win, candles, entryTime, exitTime, entryPrice, exitPrice, inRange, rangeLow, rangeHigh }) {
+  roundRect(ctx, x, y, w, h, 18);
+  ctx.fillStyle = "rgba(10,13,20,0.74)";
   ctx.fill();
-  ctx.strokeStyle = "rgba(255,255,255,0.10)";
+  ctx.strokeStyle = "rgba(255,255,255,0.16)";
   ctx.lineWidth = 1;
   ctx.stroke();
 
-  ctx.fillStyle = LABEL;
+  ctx.fillStyle = "#FFFFFF";
   ctx.font = `700 18px ${FONT}`;
   ctx.fillText("PRICE (SOL)", x + 24, y + 38);
   if (inRange != null) {
     pill(ctx, inRange ? "IN RANGE" : "OUT OF RANGE", x + w - 22, y + 16, {
-      color: inRange ? GREEN : RED, border: inRange ? GREEN : RED, fill: "rgba(0,0,0,0.2)", size: 15, alignRight: true,
+      color: inRange ? GREEN : RED, border: inRange ? GREEN : RED, fill: "rgba(0,0,0,0.25)", size: 15, alignRight: true,
     });
   }
 
-  const cx = x + 24, cw = w - 48, cy = y + 74, ch = h - 74 - 64;
+  const cx = x + 24, cw = w - 48, cy = y + 96, ch = h - 96 - 64;
   const list = (candles || []).filter((c) => [c.o, c.h, c.l, c.c].every((v) => Number.isFinite(v) && v > 0));
   if (list.length < 2) {
     ctx.fillStyle = MUTED;
@@ -143,94 +147,86 @@ function drawChart(ctx, x, y, w, h, { candles, entryTime, exitTime, entryPrice, 
     return;
   }
   const hasRange = Number.isFinite(rangeLow) && Number.isFinite(rangeHigh) && rangeHigh > rangeLow;
-  const vals = list.flatMap((c) => [c.h, c.l]);
+  const vals = list.map((c) => c.c);
   if (hasRange) vals.push(rangeLow, rangeHigh);
   if (Number.isFinite(exitPrice) && exitPrice > 0) vals.push(exitPrice);
   // Log scale: DLMM bins are geometric, so every bin gets the same height.
   const lg = (v) => Math.log(v);
   const vHi = Math.max(...vals), vLo = Math.min(...vals);
-  const pad = (lg(vHi) - lg(vLo)) * 0.08 || 0.01;
+  const pad = (lg(vHi) - lg(vLo)) * 0.1 || 0.01;
   const top = lg(vHi) + pad, bot = lg(vLo) - pad;
   const py = (p) => cy + ((top - lg(p)) / (top - bot)) * ch;
   const t0 = list[0].t, t1 = Math.max(list.at(-1).t, Number.isFinite(exitTime) ? exitTime : 0);
   const px = (t) => cx + (t1 === t0 ? 0 : ((t - t0) / (t1 - t0)) * cw);
-  const bw = Math.max(2, Math.min(12, (cw / list.length) * 0.6));
 
-  // position range band (real lower/upper bin prices)
+  // position range: the real lower / upper bin prices as two dashed lines
   if (hasRange) {
-    const yh = py(rangeHigh), yl = py(rangeLow);
-    ctx.fillStyle = inRange === false ? "rgba(255,122,122,0.10)" : "rgba(79,227,176,0.10)";
-    ctx.fillRect(cx, yh, cw, yl - yh);
-    ctx.strokeStyle = inRange === false ? "rgba(255,122,122,0.8)" : "rgba(79,227,176,0.8)";
-    ctx.lineWidth = 1.5;
-    for (const yy of [yh, yl]) { ctx.beginPath(); ctx.moveTo(cx, yy); ctx.lineTo(cx + cw, yy); ctx.stroke(); }
-  }
-
-  // entry price dashed guide
-  const ep = Number.isFinite(entryPrice) ? entryPrice : null;
-  if (ep && ep <= top && ep >= bot) {
-    ctx.setLineDash([6, 6]);
-    ctx.strokeStyle = "rgba(255,255,255,0.55)";
-    ctx.beginPath(); ctx.moveTo(cx, py(ep)); ctx.lineTo(cx + cw, py(ep)); ctx.stroke();
+    ctx.setLineDash([7, 6]);
+    ctx.strokeStyle = "rgba(255,255,255,0.45)";
+    ctx.lineWidth = 1.2;
+    for (const v of [rangeHigh, rangeLow]) { ctx.beginPath(); ctx.moveTo(cx, py(v)); ctx.lineTo(cx + cw, py(v)); ctx.stroke(); }
     ctx.setLineDash([]);
   }
 
-  for (const c of list) {
-    const up = c.c >= c.o;
-    ctx.strokeStyle = ctx.fillStyle = up ? GREEN : RED;
-    const xm = px(c.t);
-    ctx.lineWidth = 1.5;
-    ctx.beginPath(); ctx.moveTo(xm, py(c.h)); ctx.lineTo(xm, py(c.l)); ctx.stroke();
-    const yTop = py(Math.max(c.o, c.c)), yBot = py(Math.min(c.o, c.c));
-    ctx.fillRect(xm - bw / 2, yTop, bw, Math.max(1.5, yBot - yTop));
-  }
+  // price line (closes), plain
+  const lineColor = win === false ? RED : GREEN; // line follows the result: red on a loss, green on a profit
+  ctx.save();
+  ctx.strokeStyle = lineColor;
+  ctx.lineWidth = 2.5;
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+  ctx.beginPath();
+  list.forEach((c, i) => (i ? ctx.lineTo(px(c.t), py(c.c)) : ctx.moveTo(px(c.t), py(c.c))));
+  if (Number.isFinite(exitTime) && Number.isFinite(exitPrice) && exitPrice > 0) ctx.lineTo(px(exitTime), py(exitPrice));
+  ctx.stroke();
+  ctx.restore();
 
-  const marker = (t, price, label, color) => {
-    if (!Number.isFinite(t)) return;
+  const marker = (t, price, color) => {
+    if (!Number.isFinite(t)) return null;
     const xm = Math.min(cx + cw, Math.max(cx, px(t)));
     ctx.setLineDash([5, 5]);
-    ctx.strokeStyle = "rgba(190,200,255,0.65)";
-    ctx.lineWidth = 1.5;
-    ctx.beginPath(); ctx.moveTo(xm, cy - 6); ctx.lineTo(xm, cy + ch); ctx.stroke();
+    ctx.strokeStyle = "rgba(255,255,255,0.5)";
+    ctx.lineWidth = 1.2;
+    ctx.beginPath(); ctx.moveTo(xm, cy - 8); ctx.lineTo(xm, cy + ch); ctx.stroke();
     ctx.setLineDash([]);
-    if (Number.isFinite(price)) {
+    if (Number.isFinite(price) && price > 0) {
       ctx.beginPath(); ctx.arc(xm, py(price), 6, 0, Math.PI * 2);
       ctx.fillStyle = color; ctx.fill();
       ctx.strokeStyle = "rgba(0,0,0,0.6)"; ctx.lineWidth = 2; ctx.stroke();
     }
     return xm;
   };
-  const ex = marker(entryTime, entryPrice, "ENTRY", "#FFFFFF");
-  const xx = marker(exitTime, exitPrice, "EXIT", GREEN);
-  // tags, kept apart so they never overlap
+  const ex = marker(entryTime, entryPrice, "#FFFFFF");
+  const xx = marker(exitTime, exitPrice, lineColor);
   ctx.font = `700 13px ${FONT}`;
   const tag = (xm, text) => {
-    const tw = ctx.measureText(text).width + 16;
+    const tw = ctx.measureText(text).width + 18;
     const x0 = Math.min(cx + cw - tw, Math.max(cx, xm - tw / 2));
-    roundRect(ctx, x0, cy - 30, tw, 22, 11);
-    ctx.fillStyle = "rgba(10,12,20,0.85)"; ctx.fill();
-    ctx.strokeStyle = "rgba(190,200,255,0.6)"; ctx.lineWidth = 1; ctx.stroke();
+    roundRect(ctx, x0, cy - 36, tw, 24, 8);
+    ctx.fillStyle = "rgba(10,12,20,0.9)"; ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.55)"; ctx.lineWidth = 1; ctx.stroke();
     ctx.fillStyle = "#fff";
-    ctx.fillText(text, x0 + 8, cy - 14);
+    ctx.fillText(text, x0 + 9, cy - 19);
     return [x0, x0 + tw];
   };
-  let entryBox = null;
-  if (ex != null) entryBox = tag(ex, "ENTRY");
-  if (xx != null) {
-    const tw = ctx.measureText("EXIT").width + 16;
-    let xm = xx;
-    if (entryBox && xx - tw / 2 < entryBox[1] + 6) xm = entryBox[1] + 6 + tw / 2;
-    tag(xm, "EXIT");
-  }
+  // Tags kept apart: EXIT goes right of ENTRY; at the right edge ENTRY steps left instead.
+  const wEntry = ctx.measureText("ENTRY").width + 18;
+  const wExit = ctx.measureText("EXIT").width + 18;
+  if (ex != null && xx != null) {
+    const exitX0 = Math.min(cx + cw - wExit, Math.max(xx - wExit / 2, ex + wEntry / 2 + 6));
+    tag(Math.min(ex, exitX0 - 6 - wEntry / 2), "ENTRY");
+    tag(exitX0 + wExit / 2, "EXIT");
+  } else if (ex != null) tag(ex, "ENTRY");
+  else if (xx != null) tag(xx, "EXIT");
 
-  ctx.fillStyle = MUTED;
+  ctx.fillStyle = LABEL;
   ctx.font = `700 16px ${FONT}`;
-  // HIGH/LOW = position range edges when known (like the reference card), else candle extremes.
-  const hiV = hasRange ? rangeHigh : Math.max(...list.map((c) => c.h));
-  const loV = hasRange ? rangeLow : Math.min(...list.map((c) => c.l));
-  ctx.fillText(`HIGH ${fmtPrice(hiV)}`, cx, y + h - 26);
+  // HIGH/LOW = position range edges when known (like the reference card), else price extremes.
+  const hiV = hasRange ? rangeHigh : Math.max(...list.map((c) => c.c));
+  const loV = hasRange ? rangeLow : Math.min(...list.map((c) => c.c));
+  ctx.fillText(`HIGH ${fmtPrice(hiV)}`, cx, y + h - 24);
   const lowText = `LOW ${fmtPrice(loV)}`;
-  ctx.fillText(lowText, cx + cw - ctx.measureText(lowText).width, y + h - 26);
+  ctx.fillText(lowText, cx + cw - ctx.measureText(lowText).width, y + h - 24);
 }
 
 /**
@@ -265,32 +261,35 @@ export async function renderPnlCard(o) {
   ctx.fillStyle = g;
   ctx.fillRect(0, 0, W, H);
 
-  // brand
-  roundRect(ctx, 48, 36, 52, 52, 12);
+  // brand: logo tile + PULSE LP + pool kind pill (measured on the reference card)
+  roundRect(ctx, 50, 41, 52, 52, 12);
   ctx.fillStyle = "#FFFFFF"; ctx.fill();
-  ctx.fillStyle = "#0B0D14"; ctx.font = `800 34px ${FONT}`;
-  ctx.fillText("M", 60, 75);
-  ctx.fillStyle = "#FFFFFF"; ctx.font = `800 26px ${FONT}`;
-  ctx.fillText("BOT DLMM METEORA", 116, o.subtitle ? 60 : 72);
-  if (o.subtitle) {
-    ctx.fillStyle = MUTED; ctx.font = `600 15px ${FONT}`;
-    ctx.fillText(o.subtitle, 116, 84);
-  }
+  ctx.fillStyle = "#0B0D14"; ctx.font = `900 34px ${FONT}`;
+  ctx.fillText("P", 64, 80);
+  ctx.strokeStyle = GREEN; ctx.lineWidth = 3.5; ctx.lineCap = "round";
+  ctx.beginPath(); ctx.arc(76, 67, 17, Math.PI * 0.15, Math.PI * 0.62); ctx.stroke();
+  ctx.fillStyle = "#FFFFFF"; ctx.font = `700 26px ${FONT}`;
+  ctx.fillText("PULSE LP", 124, 76);
+  const brandW = ctx.measureText("PULSE LP").width;
+  if ((o.kindLabel || o.subtitle)) pill(ctx, o.kindLabel || o.subtitle, 124 + brandW + 18, 50, { size: 14, fill: "rgba(0,0,0,0.25)" });
 
-  // pair + pnl
-  ctx.fillStyle = "#FFFFFF"; ctx.font = `800 34px ${FONT}`;
-  ctx.fillText(String(o.pair || "?").slice(0, 18), 48, 160);
-  ctx.fillStyle = LABEL; ctx.font = `700 16px ${FONT}`;
-  ctx.fillText(sol ? "PNL (SOL)" : "PNL (USD)", 48, 226);
+  // pair with accent bar
   const color = win ? GREEN : RED;
-  ctx.fillStyle = color;
-  const big = sol ? `${pnlV >= 0 ? "+" : "-"}${Math.abs(pnlV).toFixed(4)} SOL` : `${pnlV >= 0 ? "+" : "-"}$${Math.abs(pnlV).toFixed(2)}`;
-  fitFont(ctx, big, 800, 86, 520);
-  ctx.fillText(big, 44, 318);
-  ctx.font = `700 30px ${FONT}`;
-  ctx.fillText(`${Number(o.pnlPct) >= 0 ? "+" : ""}${(Number(o.pnlPct) || 0).toFixed(2)}%`, 48, 362);
+  roundRect(ctx, 51, 136, 4, 30, 2);
+  ctx.fillStyle = color; ctx.fill();
+  ctx.fillStyle = "#FFFFFF"; ctx.font = `600 40px ${FONT}`;
+  ctx.fillText(String(o.pair || "?").slice(0, 18), 71, 164);
 
-  // stats grid
+  const big = sol ? `${pnlV >= 0 ? "+" : "-"}${Math.abs(pnlV).toFixed(4)} SOL` : `${pnlV >= 0 ? "+" : "-"}$${Math.abs(pnlV).toFixed(2)}`;
+  // PnL: label, big number (a bit bigger than the reference), percent
+  ctx.fillStyle = LABEL; ctx.font = `400 17px ${FONT}`;
+  ctx.fillText(sol ? "PNL (SOL)" : "PNL (USD)", 53, 208);
+  ctx.fillStyle = color;
+  fitFont(ctx, big, 700, 62, 520);
+  ctx.fillText(big, 56, 276);
+  ctx.font = `600 30px ${FONT}`;
+  ctx.fillText(`${Number(o.pnlPct) >= 0 ? "+" : ""}${(Number(o.pnlPct) || 0).toFixed(2)}%`, 53, 322);
+
   const stats = [
     ["DEPOSIT", (sol ? o.depositSol : o.depositUsd) != null ? amt(sol ? o.depositSol : o.depositUsd) : "—"],
     ["EXIT VALUE", (sol ? o.exitValueSol : o.exitValueUsd) != null ? amt(sol ? o.exitValueSol : o.exitValueUsd) : "—"],
@@ -299,30 +298,29 @@ export async function renderPnlCard(o) {
     ["STRATEGY", o.strategy || "—"],
     [o.binsLabel || "BINS", o.bins != null ? String(o.bins) : "—"],
   ];
+  // stats: 2 columns x 3 rows, thin divider under each row
   stats.forEach(([k, v], i) => {
-    const sx = 48 + (i % 2) * 230, sy = 420 + Math.floor(i / 2) * 78;
-    ctx.fillStyle = LABEL; ctx.font = `700 15px ${FONT}`;
+    const sx = i % 2 ? 309 : 68, row = Math.floor(i / 2), sy = 368 + row * 80;
+    ctx.fillStyle = LABEL; ctx.font = `400 16px ${FONT}`;
     ctx.fillText(k, sx, sy);
-    ctx.fillStyle = "#FFFFFF"; ctx.font = `800 26px ${FONT}`;
-    ctx.fillText(String(v).slice(0, 14), sx, sy + 34);
+    ctx.fillStyle = "#FFFFFF"; ctx.font = `600 26px ${FONT}`;
+    ctx.fillText(String(v).slice(0, 14), sx, sy + 33);
   });
-  ctx.strokeStyle = "rgba(255,255,255,0.18)"; ctx.lineWidth = 1;
-  ctx.beginPath(); ctx.moveTo(48, 628); ctx.lineTo(500, 628); ctx.stroke();
-  ctx.fillStyle = MUTED; ctx.font = `700 14px ${FONT}`;
-  ctx.fillText("LP POSITION RESULT", 48, 652);
+  ctx.strokeStyle = "rgba(255,255,255,0.32)"; ctx.lineWidth = 1.5;
+  for (const yy of [424, 504]) { ctx.beginPath(); ctx.moveTo(52, yy); ctx.lineTo(548, yy); ctx.stroke(); }
 
   // right side
-  pill(ctx, o.exitLabel || "MANUAL EXIT", W - 48, 36, { size: 17, alignRight: true, fill: "rgba(0,0,0,0.2)" });
-  if (o.kindLabel) {
-    // DLMM / DLMM PRO at the top center, same pill style as MANUAL EXIT.
-    ctx.font = `700 17px ${FONT}`;
-    const kw = ctx.measureText(o.kindLabel).width + 17 * 1.6;
-    pill(ctx, o.kindLabel, (W - kw) / 2, 36, { size: 17, fill: "rgba(0,0,0,0.2)" });
-  }
-  drawChart(ctx, 600, 104, 552, 500, o);
-  ctx.fillStyle = MUTED; ctx.font = `600 16px ${FONT}`;
+  pill(ctx, o.exitLabel || "MANUAL EXIT", W - 48, 36, { size: 17, alignRight: true, fill: "rgba(0,0,0,0.25)" });
+  drawChart(ctx, 600, 96, 552, 500, { ...o, win });
+
   const ts = o.closedAt || `${new Date().toISOString().replace("T", " ").slice(0, 16)} UTC`;
-  ctx.fillText(ts, W - 48 - ctx.measureText(ts).width, 646);
+  // footer: full-width divider, LP POSITION RESULT left, timestamp right
+  ctx.strokeStyle = "rgba(255,255,255,0.22)"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(52, 612); ctx.lineTo(W - 48, 612); ctx.stroke();
+  ctx.fillStyle = LABEL; ctx.font = `400 16px ${FONT}`;
+  ctx.fillText("LP POSITION RESULT", 52, 643);
+  ctx.font = `400 16px ${FONT}`;
+  ctx.fillText(ts, W - 48 - ctx.measureText(ts).width, 643);
 
   return canvas.toBuffer("image/png");
 }

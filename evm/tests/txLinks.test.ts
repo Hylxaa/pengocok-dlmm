@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { txA, txLineHtml, txStepsHtml, escHtml, closeCaption } from '../src/bot/txLinks.js';
+import { txA, txLineHtml, txStepsHtml, escHtml, closeCaption, liveCaption } from '../src/bot/txLinks.js';
 import { formatAggregatedResult } from '../src/chain/aggregate.js';
 
 describe('short tx links (EVM result messages)', () => {
@@ -75,4 +75,18 @@ describe('short tx links (EVM result messages)', () => {
     assert.match(usdc, /Sold      <b>NEWEDEN → ETH, ETH → USDC<\/b>/);
     assert.match(usdc, /Tx: <a href="u">exit<\/a> · <a href="s1">swap 1<\/a> · <a href="s2">swap 2<\/a>$/);
   });
+});
+
+it('live card caption: same pro layout as Solana (value, PnL, fees, range)', () => {
+  const c = liveCaption({
+    name: 'NANA', tag: '🪜×3', protocol: 'v4', chain: 'Robinhood',
+    valueUsd: 257.1, pnlUsd: 7.1, pnlPct: 2.84, feesUsd: 1.2, inRange: true,
+  });
+  assert.equal(
+    c,
+    '📈 <b>NANA</b> 🪜×3 · V4 · Robinhood\n────────────\nValue     <b>$257.10</b>\nPnL       <b>+$7.10 (+2.84%)</b>\nFees      $1.20\nRange     🟢 in range',
+  );
+  const loss = liveCaption({ name: 'X', tag: '#1', protocol: 'v3', chain: 'Base', valueUsd: 90, pnlUsd: -10, pnlPct: -10, feesUsd: 0, inRange: false });
+  assert.match(loss, /^📉[\s\S]*PnL {7}<b>-\$10\.00 \(-10\.00%\)<\/b>[\s\S]*🔴 out of range$/);
+  assert.doesNotMatch(liveCaption({ name: 'Y', tag: '#2', protocol: 'v4', chain: 'BSC', valueUsd: 1, pnlUsd: 0, pnlPct: null, feesUsd: 0, inRange: null }), /Range/);
 });

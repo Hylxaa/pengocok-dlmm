@@ -80,6 +80,7 @@ export async function buildEvmPnlCard(params: {
   return renderEvmPnlCard({
     pair: `${orientation.baseSymbol}/${orientation.quoteSymbol}`,
     subtitle: `${head.protocol.toUpperCase()} · ${chainName(chainId)}`,
+    kindLabel: head.protocol === 'v4' ? 'V4' : head.dex === 'pancakeswap' ? 'PCS V3' : 'V3',
     chain: chainName(chainId),
     quoteSymbol: orientation.quoteSymbol,
     pnlUsd: pnl.pnlUsd,

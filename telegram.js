@@ -3,7 +3,25 @@
 import { log } from "./logger.js";
 
 const TOKEN = process.env.TELEGRAM_BOT_TOKEN || null;
-const BASE  = TOKEN ? `https://api.telegram.org/bot${TOKEN}` : null;
+// Multi-user: a worker talks to the Pulse gateway over a Unix socket instead of Telegram.
+// The gateway holds the real token; TELEGRAM_BOT_TOKEN here is the worker's own key.
+const API_SOCKET = process.env.TELEGRAM_API_SOCKET || null;
+const API_ROOT = API_SOCKET ? "http://pulse-gw" : "https://api.telegram.org";
+const BASE  = TOKEN ? `${API_ROOT}/bot${TOKEN}` : null;
+let _dispatcher = null;
+async function tgDispatcher() {
+  if (!API_SOCKET) return undefined;
+  if (!_dispatcher) {
+    const { Agent } = await import("undici");
+    _dispatcher = new Agent({ connect: { socketPath: API_SOCKET } });
+  }
+  return _dispatcher;
+}
+/** fetch() to the Bot API: straight to Telegram, or through the gateway socket. */
+async function tgFetch(url, opts = {}) {
+  const dispatcher = await tgDispatcher();
+  return fetch(url, dispatcher ? { ...opts, dispatcher } : opts);
+}
 const ALLOWED_USER_IDS = new Set(
   String(process.env.TELEGRAM_ALLOWED_USER_IDS || "")
     .split(",")
@@ -60,7 +78,7 @@ async function fetchTgRetry(url, opts, tag) {
   const delays = [2000, 5000];
   for (let att = 0; ; att++) {
     try {
-      const res = await fetch(url, opts);
+      const res = await tgFetch(url, opts);
       if (res.ok || (res.status < 500 && res.status !== 429) || att >= delays.length) return res;
       log("telegram_warn", `${tag} HTTP ${res.status} — retry ${att + 1}/${delays.length}`);
     } catch (e) {
@@ -217,8 +235,9 @@ export async function sendPhotoWithButtons(pngBuffer, caption, inlineKeyboard, f
 // Persistent keyboard under the chat input (Telegram reply keyboard).
 export const HOME_LABEL = "🏠 Home";
 export const POSITIONS_LABEL = "📊 Positions";
+export const SETTINGS_LABEL = "⚙️ Settings";
 export const REPLY_KEYBOARD = {
-  keyboard: [[{ text: HOME_LABEL }, { text: POSITIONS_LABEL }]],
+  keyboard: [[{ text: HOME_LABEL }, { text: POSITIONS_LABEL }], [{ text: SETTINGS_LABEL }]],
   resize_keyboard: true,
   is_persistent: true,
 };
@@ -313,7 +332,7 @@ function preRouted(update) {
 async function poll(onMessage) {
   while (_polling) {
     try {
-      const res = await fetch(
+      const res = await tgFetch(
         `${BASE}/getUpdates?offset=${_offset}&timeout=30`,
         { signal: AbortSignal.timeout(35_000) }
       );
@@ -362,7 +381,7 @@ async function poll(onMessage) {
       }
     } catch (e) {
       if (!e.message?.includes("aborted")) {
-        log("telegram_error", `Poll error: ${e.message}`);
+        log("telegram_error", `Poll error: ${e.message}${e.cause?.code ? ` (${e.cause.code})` : ""}`);
       }
       await sleep(5000);
     }
@@ -383,11 +402,11 @@ export function stopPolling() {
 /** Download a file sent to the bot (max 10 MB). */
 export async function downloadTelegramFile(fileId) {
   if (!BASE) throw new Error("Telegram not configured");
-  const meta = await fetch(`${BASE}/getFile?file_id=${encodeURIComponent(fileId)}`).then((r) => r.json());
+  const meta = await tgFetch(`${BASE}/getFile?file_id=${encodeURIComponent(fileId)}`).then((r) => r.json());
   const fp = meta?.result?.file_path;
   if (!fp) throw new Error("File tidak bisa diambil dari Telegram");
   if (meta.result.file_size > 10 * 1024 * 1024) throw new Error("Gambar maksimal 10 MB");
-  const res = await fetch(`https://api.telegram.org/file/bot${TOKEN}/${fp}`);
+  const res = await tgFetch(`${API_ROOT}/file/bot${TOKEN}/${fp}`);
   if (!res.ok) throw new Error(`Download gagal: ${res.status}`);
   return Buffer.from(await res.arrayBuffer());
 }

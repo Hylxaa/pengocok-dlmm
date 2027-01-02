@@ -87,6 +87,7 @@ export function rpcMenuText(health: Health | null = null, now = Date.now()): str
       );
     });
   }
+  if (process.env.PULSE_SHARED_RPC === '1') out.push('', '🔗 <i>RPC dari admin ikut dipakai.</i>');
   if (!keys.length && !others.length) out.push('', '<i>Belum ada RPC pribadi, semua chain pakai public.</i>');
   out.push('', '<b>🛟 Backup public</b>');
   for (const id of SUPPORTED_CHAIN_IDS) {

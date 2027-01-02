@@ -269,7 +269,7 @@ export function detailButtons(p, unit = currentUnit()) {
     [{ text: "💸 Claim", callback_data: `pos:c:${a}` }],
     [{ text: "🚪 Exit", callback_data: `pos:x:${a}` }, { text: "🚪 Exit & Sell", callback_data: `pos:xs:${a}` }],
     [{ text: "🔄 Reposition", callback_data: `pos:rp:${a}` }, { text: "🔁 Withdraw & Add", callback_data: `flip:m:${a}` }],
-    [{ text: "🎯 TP / SL", callback_data: "pos:soon:tpsl" }, { text: "🖼️ Card", callback_data: `pos:card:${a}` }, { text: isPrivate() ? "👁️ Show" : "🙈 Private", callback_data: `pos:priv:${a}` }],
+    [{ text: "🎯 TP / SL", callback_data: "pos:soon:tpsl" }, { text: "🖼️ Card", callback_data: `pos:card:${a}` }, { text: isPrivate() ? "Show" : "Private", callback_data: `pos:priv:${a}` }],
     [{ text: "🌊 Meteora", url: `https://app.meteora.ag/${isPro(p) ? "dlmm-pro" : "dlmm"}/${p.pool}` }, { text: "🔍 Solscan", url: solscanAccount(a) }],
     [{ text: "⬅️ List", callback_data: "pos" }, unitButton(unit, `pos:u:${a}`), { text: "🔄 Refresh", callback_data: `pos:r:${a}` }],
   ];
@@ -492,7 +492,7 @@ async function sendCard(p, title, opts = {}) {
   try {
     const u = unitView(p, currentUnit());
     const png = await renderPnlCard(await cardData(p, opts));
-    return !!(await sendPhoto(png, `${u.pnlRaw >= 0 ? "🟢" : "🔴"} ${positionName(p)} — ${title}\nPnL: ${u.pnl} (${signedPct(u.pct)})`));
+    return !!(await sendPhotoHtml(png, cardCaption(p)));
   } catch (e) {
     log("card_warn", `PnL card gagal: ${e.message}`);
     return false;
@@ -572,6 +572,28 @@ export function repositionText(p, res) {
  *   Sold      free → SOL
  *   Tx: exit · sell        (one short link per step)
  */
+/**
+ * Caption under a live position card:
+ *   📈 LEANBOY-SOL · DLMM
+ *   ────────────
+ *   Value     $657.20
+ *   PnL       +$20.07 (+3.15%)
+ *   Fees      $4.10
+ *   Range     🟢 in range
+ */
+export function cardCaption(p) {
+  const u = unitView(p, currentUnit());
+  const oor = p.in_range === false;
+  return [
+    `${u.pnlRaw < 0 ? "📉" : "📈"} <b>${esc(positionName(p))}</b> · ${isPro(p) ? "DLMM PRO" : "DLMM"}`,
+    "────────────",
+    `Value     <b>${esc(money(u.value))}</b>`,
+    `PnL       <b>${esc(money(u.pnl))} (${esc(signedPct(u.pct))})</b>`,
+    `Fees      ${esc(money(u.fees))}`,
+    p.in_range == null ? null : `Range     ${oor ? "🔴 out of range" : "🟢 in range"}`,
+  ].filter(Boolean).join("\n");
+}
+
 export function exitCaption(p, { sell = false, alreadyClosed = false, txs = [], sold = [], sellTx = null } = {}) {
   const u = unitView(p, currentUnit());
   return [

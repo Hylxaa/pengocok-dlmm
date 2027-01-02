@@ -42,7 +42,7 @@ globalThis.fetch = async (input, options) => {
       assert(deleted.includes(915) && deleted.includes(918), "both RPC messages must be deleted");
       const kb = markups.filter(m => m?.keyboard);
       assert(kb.length >= 2, "reply keyboard installed on startup and /start");
-      assert.deepEqual(kb[0].keyboard, [[{ text: "🏠 Home" }, { text: "📊 Positions" }]]);
+      assert.deepEqual(kb[0].keyboard, [[{ text: "🏠 Home" }, { text: "📊 Positions" }], [{ text: "⚙️ Settings" }]]);
       assert.equal(kb[0].is_persistent, true);
       assert(sent.filter(x => /Pulse LP · ◎ Solana — pilih aksi/.test(x)).length >= 2, "🏠 Home opens the main menu");
       assert(sent.some(x => /🌐 <b>RPC<\\/b> · 0\\/10 saved/.test(x)));

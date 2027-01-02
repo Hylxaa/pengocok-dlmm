@@ -49,6 +49,42 @@ export function txStepsHtml(steps: Array<[string, string | null | undefined]>): 
  *   Tx: exit · swap                    (one short link per step; "Tx: tx" without zapout)
  * Lines with unknown values are left out.
  */
+const usd = (v: number) =>
+  `${v < 0 ? '-' : ''}$${Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+
+/**
+ * Caption under a live EVM position card (same layout as Solana):
+ *   📈 NANA 🪜×3 · V4 · Robinhood
+ *   ────────────
+ *   Value     $257.10
+ *   PnL       +$7.10 (+2.84%)
+ *   Fees      $1.20
+ *   Range     🟢 in range
+ */
+export function liveCaption(p: {
+  name: string;
+  tag: string;
+  protocol: string;
+  chain: string;
+  valueUsd: number;
+  pnlUsd: number;
+  pnlPct: number | null;
+  feesUsd: number;
+  inRange: boolean | null;
+}): string {
+  const pct = p.pnlPct == null ? '' : ` (${p.pnlPct >= 0 ? '+' : ''}${p.pnlPct.toFixed(2)}%)`;
+  return [
+    `${p.pnlUsd < 0 ? '📉' : '📈'} <b>${escHtml(p.name)}</b> ${escHtml(p.tag)} · ${escHtml(p.protocol.toUpperCase())} · ${escHtml(p.chain)}`,
+    '────────────',
+    `Value     <b>${usd(p.valueUsd)}</b>`,
+    `PnL       <b>${p.pnlUsd > 0 ? '+' : ''}${usd(p.pnlUsd)}${pct}</b>`,
+    `Fees      ${usd(p.feesUsd)}`,
+    p.inRange == null ? null : `Range     ${p.inRange ? '🟢 in range' : '🔴 out of range'}`,
+  ]
+    .filter((x) => x != null)
+    .join('\n');
+}
+
 export function closeCaption(p: {
   rungs: number;
   tokenId: string;

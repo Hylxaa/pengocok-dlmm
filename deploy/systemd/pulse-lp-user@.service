@@ -1,0 +1,66 @@
+[Unit]
+Description=Pulse LP worker for Telegram user %i
+Wants=network-online.target pulse-lp-gw.service
+After=network-online.target pulse-lp-gw.service
+StartLimitIntervalSec=0
+# Only numeric Telegram IDs that the gateway has a key for
+ConditionPathExists=/var/lib/pulse-lp-gw/keys/%i.key
+
+[Service]
+Type=simple
+DynamicUser=yes
+# one dynamic OS user PER Telegram ID (without this every instance shares "pulse-lp-user")
+User=pulse-lp-u%i
+Group=pulse-lp-u%i
+SupplementaryGroups=pulse-lp
+StateDirectory=pulse-lp-users/%i
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/pulse-lp-users/%i
+LoadCredential=gwkey:/var/lib/pulse-lp-gw/keys/%i.key
+EnvironmentFile=-/etc/pulse-lp/user-%i.env
+# admin RPCs, written by pulse-lp-reconcile only for IDs ticked in 👥 Access
+EnvironmentFile=-/etc/pulse-lp/shared-rpc-%i.env
+Environment=NODE_ENV=production
+Environment=TELEGRAM_CHAT_ID=%i
+Environment=STORE_DIR=/var/lib/pulse-lp-users/%i
+Environment=HOME=/var/lib/pulse-lp-users/%i
+Environment=TELEGRAM_API_SOCKET=/run/pulse-lp-gw/gw.sock
+ExecStart=/usr/bin/node /opt/pulse-lp/worker.js
+Restart=always
+RestartSec=10s
+UMask=0077
+LimitCORE=0
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectHome=yes
+ProtectSystem=strict
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @reboot @swap @module @raw-io @debug @cpu-emulation @obsolete
+# Workers reach the internet only: no loopback / private / link-local / the VPS itself.
+# DNS goes to the local resolver stub only
+IPAddressAllow=127.0.0.53 127.0.0.54
+IPAddressDeny=127.0.0.0/8 ::1/128 169.254.0.0/16 fe80::/10 224.0.0.0/4 ff00::/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 fc00::/7 161.97.174.111
+# the only local thing a worker talks to is the gateway socket; other sockets on the host stay out of reach
+InaccessiblePaths=-/run/postgresql -/var/run/postgresql -/run/dbus -/var/lib/pulse-lp -/var/lib/pulse-lp-gw -/etc/pulse-lp
+MemoryMax=600M
+TasksMax=128
+
+[Install]
+WantedBy=multi-user.target

@@ -6,7 +6,7 @@
 import fs from "fs";
 import path from "path";
 import { log } from "../logger.js";
-import { HOME_LABEL, POSITIONS_LABEL } from "../telegram.js";
+import { HOME_LABEL, POSITIONS_LABEL, SETTINGS_LABEL } from "../telegram.js";
 
 const DIR = process.env.STORE_DIR || ".";
 const MODE_FILE = path.join(DIR, "hub-mode.json");
@@ -23,7 +23,8 @@ export const TO_EVM_LABEL = "⟠ EVM";
 const OLD_LABELS = new Set(["◎", "⟠", "◎ ⇄ ⟠"]);
 export const toggleLabel = (mode) => (mode === "evm" ? TO_SOL_LABEL : TO_EVM_LABEL);
 export const replyKeyboard = (mode) => ({
-  keyboard: [[{ text: toggleLabel(mode) }, { text: HOME_LABEL }, { text: POSITIONS_LABEL }]],
+  // ⚙️ Settings sits alone on the bottom row.
+  keyboard: [[{ text: toggleLabel(mode) }, { text: HOME_LABEL }, { text: POSITIONS_LABEL }], [{ text: SETTINGS_LABEL }]],
   resize_keyboard: true,
   is_persistent: true,
 });
@@ -92,6 +93,8 @@ export function routeUpdate(update, mode) {
   if (OLD_LABELS.has(text)) return { to: "toggle", mode: mode === "evm" ? "solana" : "evm" };
   // 🏠 Home opens the menu of the chain the toggle is on.
   if (text === HOME_LABEL) return mode === "evm" ? { to: "evm", update: withText(update, "/evm"), mode: "evm" } : { to: "solana", menu: true };
+  // ⚙️ Settings opens the settings of the chain the toggle is on.
+  if (text === SETTINGS_LABEL) return mode === "evm" ? { to: "evm", update: withText(update, "/settings"), mode: "evm" } : { to: "solana" };
   if (cmd === "/start") {
     return { to: "picker", edit: false, keyboard: true };
   }

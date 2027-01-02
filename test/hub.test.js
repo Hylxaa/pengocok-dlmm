@@ -62,6 +62,17 @@ test("hub: keyboard toggle shows the chain a tap switches to", async () => {
   assert.equal(replyKeyboard("evm").keyboard[0][0].text, "◎ SOL");
   assert.equal(replyKeyboard("solana").keyboard[0][0].text, "⟠ EVM");
   assert.deepEqual(replyKeyboard("evm").keyboard[0].slice(1).map((b) => b.text), ["🏠 Home", "📊 Positions"]);
+  // ⚙️ Settings alone on the bottom row
+  assert.deepEqual(replyKeyboard("solana").keyboard.at(-1).map((b) => b.text), ["⚙️ Settings"]);
+});
+
+test("hub: ⚙️ Settings opens the settings of the active chain", () => {
+  const e = routeUpdate(txt("⚙️ Settings"), "evm");
+  assert.equal(e.to, "evm");
+  assert.equal(e.update.message.text, "/settings");
+  assert.deepEqual(e.update.message.entities, [{ type: "bot_command", offset: 0, length: 9 }]);
+  // Solana: bot.js handles the label itself (opens Solana settings)
+  assert.deepEqual(routeUpdate(txt("⚙️ Settings"), "solana"), { to: "solana" });
 });
 
 test("hub: 🏠 Home on EVM becomes a real /evm command (bot_command entity)", () => {

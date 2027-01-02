@@ -1,3 +1,5 @@
+import http from 'node:http';
+import net from 'node:net';
 import {
   Bot,
   GrammyError,
@@ -26,7 +28,7 @@ import {
   type SupportedChainId,
 } from '../config.js';
 import { requireAuth } from './auth.js';
-import { closeCaption, escHtml, txA, txLineHtml } from './txLinks.js';
+import { closeCaption, liveCaption, escHtml, txA, txLineHtml } from './txLinks.js';
 import {
   getSession,
   resetFlow,
@@ -126,6 +128,21 @@ import {
   resumePendingFlip,
 } from './flipService.js';
 import { registerLiveRangeHandlers, stopLiveRangeSession } from './liveRange.js';
+import { executeReposition, heldAmounts, loadRepoTarget } from './reposition.js';
+import { ladderDetailBlock, rangeBar as ladderRangeBar, repoLadderResult } from './ladderView.js';
+import { liveRungs } from './ladderLive.js';
+import {
+  defaultRepoChoice,
+  repoConfirmText,
+  repoHalfDoneText,
+  repoResultText,
+  repoSide,
+  repoStrategyLabel,
+  spanTicks,
+  updatedAt as repoUpdatedAt,
+  widthPercentForSpan,
+  type RepoChoice,
+} from './repositionPlan.js';
 import { formatFeeLabel, poolPickerKeyboard } from './poolPicker.js';
 import { handleRpcInput, registerRpcMenu } from './rpcMenu.js';
 import { detectChains } from '../chain/detect.js';
@@ -650,8 +667,30 @@ Experimental TP/SL
 
 Defaults persist across sessions.`;
 
+/**
+ * Multi-user worker: Bot API calls go to the Pulse gateway over a Unix socket
+ * (TELEGRAM_API_SOCKET) instead of api.telegram.org. Unset = talk to Telegram directly.
+ */
+function gatewayClient(): ConstructorParameters<typeof Bot>[1] {
+  const socketPath = process.env.TELEGRAM_API_SOCKET;
+  if (!socketPath) return undefined;
+  class SocketAgent extends http.Agent {
+    createConnection(_opts: unknown, cb?: (err: Error | null, socket: net.Socket) => void): net.Socket {
+      const sock = net.createConnection(socketPath!);
+      if (cb) sock.once('connect', () => cb(null, sock));
+      return sock;
+    }
+  }
+  return {
+    client: {
+      apiRoot: 'http://pulse-gw',
+      baseFetchConfig: { agent: new SocketAgent({ keepAlive: true }), compress: true } as never,
+    },
+  };
+}
+
 export function createBot(): Bot {
-  const bot = new Bot(config.telegramToken.trim());
+  const bot = new Bot(config.telegramToken.trim(), gatewayClient());
   registerLiveRangeHandlers(bot, stopLiveListSession);
   registerRpcMenu(bot);
 
@@ -3345,12 +3384,185 @@ export function createBot(): Bot {
     );
   });
 
+  // ─── ♻️ Reposition (same concept as Solana) ─────────────────────────────
+  // Out of range only: exit fully, reopen next to the price with what came out. Confirm screen
+  // with ⚙️ Atur / 🔄 Refresh / ✅ Konfirmasi / ⬅️ Kembali; choices live per position.
+  const repoDraft = new Map<string, RepoChoice>();
+  const repoBusy = new Set<string>();
+  const repoKey = (chainId: number, id: string) => `${chainId}:${id}`;
+
+  // Refresh with nothing changed must never show 'message is not modified'.
+  async function repoEdit(ctx: Context, text: string, opts: Parameters<Context['editMessageText']>[1]): Promise<void> {
+    try {
+      await ctx.editMessageText(text, opts);
+    } catch (e) {
+      if (!isBenignListEditError(e)) throw e;
+    }
+  }
+
+  async function showRepo(ctx: Context, protocol: 'v3' | 'v4', dex: DexId, tokenId: bigint, mode: 'confirm' | 'settings'): Promise<void> {
+    const s = syncSessionFromPrefs(ctx.from!.id);
+    const id = `${protocol}:${dexCode(dex)}:${tokenId}`;
+    const back = new InlineKeyboard().text('⬅️ Kembali', `pos:${id}`);
+    const t = await loadRepoTarget(s.chainId, tokenId, protocol, dex).catch(() => null);
+    if (!t) {
+      await repoEdit(ctx, `#${tokenId} sudah tutup atau gak aktif.`, { reply_markup: back });
+      return;
+    }
+    const side = repoSide(t.members);
+    const key = repoKey(s.chainId, t.tokenId);
+    if (!side) {
+      repoDraft.delete(key);
+      await repoEdit(ctx, `♻️ <b>Reposition</b> · ${escHtml(t.name)} ${escHtml(t.tag)}\nMasih in range, belum perlu reposition.`, {
+        parse_mode: 'HTML',
+        reply_markup: back,
+      });
+      return;
+    }
+    const choice = repoDraft.get(key) ?? defaultRepoChoice(t.rungIds.length, protocol);
+    repoDraft.set(key, choice);
+    const span = spanTicks(t.members);
+    if (mode === 'confirm') {
+      const kb = new InlineKeyboard()
+        .text('✅ Konfirmasi', `rpg:${id}`)
+        .text('🔄 Refresh', `repo:${id}`)
+        .row()
+        .text('⚙️ Atur', `rpa:${id}`)
+        .text('⬅️ Kembali', `pos:${id}`);
+      // Live preview of the NEW position, exactly like Confirm mint: rungs, % from price, amount
+      // and the mcap band of each rung at the current pool price (changes on every 🔄 Refresh).
+      const head = t.members[0]!;
+      const held = heldAmounts(t, side);
+      const amountRaw = (held.principal * BigInt(Math.round(Math.min(100, Math.max(1, choice.pct))))) / 100n;
+      let preview = '';
+      try {
+        const widthPercent = choice.width === 'same' ? widthPercentForSpan(span) : choice.width;
+        const r = await describeMintPreview({
+          chainId: s.chainId,
+          poolAddress: String(head.poolAddress ?? head.poolId ?? ''),
+          depositToken: side.address as Address,
+          balancePercent: 100,
+          widthPercent,
+          strategy: protocol === 'v4' ? choice.strategy : 'spot',
+          rungs: choice.rungs,
+          protocol,
+          poolKey: head.poolKey,
+          poolId: head.poolId,
+          amountRaw: amountRaw > 0n ? amountRaw : undefined,
+          sizeLabel: choice.pct >= 100 ? 'hasil exit' : `${choice.pct}% hasil exit`,
+        });
+        preview = r.text.trim();
+      } catch (e) {
+        preview = `⚠️ Preview gagal: ${(e instanceof Error ? e.message : String(e)).slice(0, 160)}`;
+      }
+      const ver = protocol === 'v4' ? 'v4' : dex === 'pancakeswap' ? 'PCS v3' : 'UNI v3';
+      const text =
+        `♻️ Reposition · ${CHAINS[s.chainId].name} · ${ver} · ${repoStrategyLabel(choice)}\n` +
+        `${t.name} ${t.tag} · out of range · isinya ${side.symbol}\n` +
+        `range ${choice.width === 'same' ? 'sama' : `0→${choice.width}%`} from market · fee tetap di wallet\n\n` +
+        `${preview}\n\n` +
+        `⏱️ Live @ ${repoUpdatedAt()} — tap Refresh if price moved`;
+      await repoEdit(ctx, text, { reply_markup: kb, link_preview_options: { is_disabled: true } });
+      return;
+    }
+    const mark = (on: boolean, txt: string) => (on ? `✅ ${txt}` : txt);
+    const kb = new InlineKeyboard().text(mark(choice.strategy === 'spot', 'Spot'), `rps:spot:${id}`);
+    if (protocol === 'v4') kb.text(mark(choice.strategy === 'bidask', 'Bid-Ask'), `rps:bidask:${id}`);
+    kb.row();
+    if (protocol === 'v4' && choice.strategy === 'bidask') {
+      for (const n of LADDER_CHOICES) kb.text(mark(choice.rungs === n, `${n} rung`), `rpn:${n}:${id}`);
+      kb.row();
+    }
+    kb.text(mark(choice.width === 'same', 'Sama'), `rpw:same:${id}`);
+    for (const w of getUserPrefs(ctx.from!.id).rangePresets.slice(0, 3)) kb.text(mark(choice.width === w, `${w}%`), `rpw:${w}:${id}`);
+    kb.row();
+    for (const n of [25, 50, 75, 100]) kb.text(mark(choice.pct === n, n === 100 ? 'Semua' : `${n}%`), `rpm:${n}:${id}`);
+    kb.row().text('⬅️ Kembali', `repo:${id}`);
+    await repoEdit(ctx, 
+      repoConfirmText({ name: t.name, tag: t.tag, side, choice, span, title: '⚙️ <b>Reposition settings</b>' }),
+      { parse_mode: 'HTML', reply_markup: kb },
+    );
+  }
+
+  const repoArgs = (m: string | RegExpMatchArray, from = 1) =>
+    [(m as RegExpMatchArray)[from] as 'v3' | 'v4', parseDexCode((m as RegExpMatchArray)[from + 1]), BigInt((m as RegExpMatchArray)[from + 2]!)] as const;
+
   bot.callbackQuery(/^repo:(v3|v4):(uni|pcs):(\d+)$/, async (ctx) => {
     if (!(await requireAuth(ctx))) return;
-    await ctx.answerCallbackQuery({
-      text: 'Reposition EVM belum tersedia, pakai Exit lalu deploy ulang.',
-      show_alert: true,
-    });
+    if (ctx.chat) await stopLiveListSession(ctx.chat.id);
+    await ctx.answerCallbackQuery();
+    await showRepo(ctx, ...repoArgs(ctx.match!), 'confirm');
+  });
+  bot.callbackQuery(/^rpa:(v3|v4):(uni|pcs):(\d+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery();
+    await showRepo(ctx, ...repoArgs(ctx.match!), 'settings');
+  });
+  bot.callbackQuery(/^rp(s|n|w|m):([a-z0-9.]+):(v3|v4):(uni|pcs):(\d+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery();
+    const s = syncSessionFromPrefs(ctx.from!.id);
+    const [protocol, dex, tokenId] = repoArgs(ctx.match!, 3);
+    const ladder = getLadderIdFor(s.chainId, tokenId.toString());
+    const rungs = ladder ? listLadderPositions(s.chainId, ladder, 'open').length : 1;
+    const key = repoKey(s.chainId, tokenId.toString());
+    const c = { ...(repoDraft.get(key) ?? defaultRepoChoice(rungs, protocol)) };
+    const kind = ctx.match![1];
+    const v = ctx.match![2]!;
+    if (kind === 's' && (v === 'spot' || (v === 'bidask' && protocol === 'v4'))) c.strategy = v;
+    if (kind === 'n' && (LADDER_CHOICES as readonly number[]).includes(Number(v))) c.rungs = Number(v);
+    if (kind === 'w') c.width = v === 'same' ? 'same' : Number(v) > 0 && Number(v) < 100 ? Number(v) : c.width;
+    if (kind === 'm' && [25, 50, 75, 100].includes(Number(v))) c.pct = Number(v);
+    repoDraft.set(key, c);
+    await showRepo(ctx, protocol, dex, tokenId, 'settings');
+  });
+  bot.callbackQuery(/^rpg:(v3|v4):(uni|pcs):(\d+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const s = syncSessionFromPrefs(ctx.from!.id);
+    const [protocol, dex, tokenId] = repoArgs(ctx.match!);
+    const key = repoKey(s.chainId, tokenId.toString());
+    if (repoBusy.has(key)) {
+      await ctx.answerCallbackQuery({ text: '⏳ Reposition posisi ini masih jalan.' });
+      return;
+    }
+    await ctx.answerCallbackQuery({ text: 'Reposition…' });
+    const t = await loadRepoTarget(s.chainId, tokenId, protocol, dex).catch(() => null);
+    if (!t || !repoSide(t.members)) {
+      await showRepo(ctx, protocol, dex, tokenId, 'confirm');
+      return;
+    }
+    repoBusy.add(key);
+    const done = new InlineKeyboard().text('📊 Positions', 'list:refresh').text('⬅️ Menu', 'evm:menu');
+    try {
+      await repoEdit(ctx, '⏳ Reposition berjalan…', {});
+      const choice = repoDraft.get(key) ?? defaultRepoChoice(t.rungIds.length, protocol);
+      const r = await executeReposition(t, choice);
+      repoDraft.delete(key);
+      const text = r.ok
+        ? r.rungs.length > 1
+          ? repoLadderResult({
+              name: t.name,
+              strategy: repoStrategyLabel(choice),
+              rungs: r.rungs,
+              received: r.received,
+              feeKept: r.feeKept,
+              modal: r.modal,
+              exitTx: r.exitTx,
+              deployTx: r.deployTx,
+            })
+          : repoResultText({ name: t.name, symbol: r.side.symbol, tag: r.tag, exitTx: r.exitTx, deployTx: r.deployTx })
+        : r.halfDone
+          ? repoHalfDoneText({ error: r.error, exitTx: r.exitTx })
+          : `❌ Reposition gagal: ${escHtml(r.error)}`;
+      await ctx.reply(text, { parse_mode: 'HTML', reply_markup: done, link_preview_options: { is_disabled: true } });
+    } catch (e) {
+      await ctx.reply(`❌ Reposition gagal: ${escHtml((e instanceof Error ? e.message : String(e)).slice(0, 300))}`, {
+        parse_mode: 'HTML',
+        reply_markup: done,
+      });
+    } finally {
+      repoBusy.delete(key);
+    }
   });
 
   bot.callbackQuery(/^noflip:(v3|v4):(uni|pcs):(\d+)$/, async (ctx) => {
@@ -6999,12 +7211,32 @@ async function showPositionDetail(
         inRange: group.members.some((m) => m.inRange),
       }
     : p;
-  const text = await formatPositionLine(span, {
+  let text = await formatPositionLine(span, {
     pnlPctOverride: ladderPnl ? ladderPnl.pnlPct : undefined,
     pnlUsdOverride: ladderPnl ? ladderPnl.pnlUsd : undefined,
     valueUsdOverride: ladderPnl ? group.valueUsd : undefined,
     unclaimedUsdOverride: ladderPnl ? group.unclaimedFeesUsd : undefined,
   });
+  // Ladder: live rung progress (✅ terisi / 🔄 sebagian / ⏳ menunggu) + range bar from the price,
+  // recomputed from chain on every 🔄 Refresh.
+  if (group.members.length > 1) {
+    const rungs = liveRungs(chainId, group.members);
+    const o = resolvePriceOrientation({ symbol0: p.symbol0, symbol1: p.symbol1 });
+    const at = (tick: number) => orientedPriceAtTick({ ...p, tick, orientation: o }).value;
+    const lo = Math.min(at(span.tickLower), at(span.tickUpper));
+    const hi = Math.max(at(span.tickLower), at(span.tickUpper));
+    const claimed = ladderPnl?.feesClaimedUsd ?? null;
+    const block = ladderDetailBlock({ rungs, strategy: 'Bid-Ask', claimedUsd: claimed });
+    const bar = ladderRangeBar({ low: lo, high: hi, current: at(p.currentTick) });
+    const lines = text.split('\n');
+    const clockAt = lines.findIndex((l) => l.startsWith('🕐 '));
+    if (clockAt > 0) {
+      lines.splice(clockAt, 0, block, '', bar, '');
+      text = lines.join('\n');
+    } else {
+      text = `${text}\n\n${block}\n\n${bar}`;
+    }
+  }
 
   const ver = p.protocol === 'v4' ? 'v4' : 'v3';
   const dCode = dexCode(p.dex);
@@ -7017,21 +7249,23 @@ async function showPositionDetail(
   const stable = pairStableSymbol(chainId, p.token0, p.token1);
   const lineage = group.ladderId ? getFlipLineageFor(chainId, p.tokenId.toString()) : null;
   const canFlip = group.ladderId && ver === 'v4' && lineage?.side !== 'ask' && fill && fill.baseAcquired > 0n;
+  // Same layout as the friend bot: Claim | Exit, Zap → native | Zap → stable, Reposition | PnL card,
+  // ← Positions | Refresh. Flip + TP/SL stay available below.
   const kb = new InlineKeyboard()
-    .text('🚪 Exit', `close:${id}`)
     .text('💰 Claim fees', `claim:${id}`)
+    .text(group.members.length > 1 ? '🚪 Exit rung' : '🚪 Exit', `close:${id}`)
     .row()
-    .text(`⚡ → ${native}`, `pclose:eth:${id}`)
-    .text(`⚡ → ${stable}`, `pclose:usdg:${id}`)
+    .text(`⚡ Zap → ${native}`, `pclose:eth:${id}`)
+    .text(`⚡ Zap → ${stable}`, `pclose:usdg:${id}`)
     .row()
     .text('♻️ Reposition', `repo:${id}`)
-    .text(canFlip ? `🔀 Flip (${(fill!.filled * 100).toFixed(0)}%)` : '🔀 Flip', canFlip ? `flip:${id}` : `noflip:${id}`)
-    .row()
-    .text('🎯 Set TP/SL', `tpset:${id}`)
-    .text('📈 Card', `gen:${id}`)
+    .text('📈 PnL card', `gen:${id}`)
     .row()
     .text('← Positions', 'list:refresh')
-    .text('🔄 Refresh', `pos:${id}`);
+    .text('🔄 Refresh', `pos:${id}`)
+    .row()
+    .text(canFlip ? `🔀 Flip (${(fill!.filled * 100).toFixed(0)}%)` : '🔀 Flip', canFlip ? `flip:${id}` : `noflip:${id}`)
+    .text('🎯 Set TP/SL', `tpset:${id}`);
 
   const opts = { reply_markup: kb, link_preview_options: { is_disabled: true } };
   if (asReply) await ctx.reply(text, opts);
@@ -7564,10 +7798,15 @@ async function handleGenerate(ctx: Context, presetTokenId?: string): Promise<voi
       ? listLadderPositions(chainId, pos.ladderId, 'all')
       : [pos];
 
+    // protocol / dex always passed: without them the v3 ledger is read and a v4 deposit counts as 0
     let pnl = await computePositionPnl(
       chainId,
       pos.tokenId,
-      live ?? (pos.status === 'closed' ? { valueUsd: 0, unclaimedFeesUsd: 0, protocol: pos.protocol, dex: pos.dex } : null),
+      live
+        ? { ...live, protocol: pos.protocol, dex: pos.dex }
+        : pos.status === 'closed'
+          ? { valueUsd: 0, unclaimedFeesUsd: 0, protocol: pos.protocol, dex: pos.dex }
+          : null,
     );
     let cardPos = pos;
 
@@ -7583,12 +7822,11 @@ async function handleGenerate(ctx: Context, presetTokenId?: string): Promise<voi
       }
       const parts = await Promise.all(
         siblings.map((r) =>
-          computePositionPnl(
-            chainId,
-            r.tokenId,
-            liveBy.get(r.tokenId) ??
-              (r.status === 'closed' ? { valueUsd: 0, unclaimedFeesUsd: 0, protocol: r.protocol, dex: r.dex } : null),
-          ),
+          computePositionPnl(chainId, r.tokenId, {
+            ...(liveBy.get(r.tokenId) ?? { valueUsd: 0, unclaimedFeesUsd: 0 }),
+            protocol: r.protocol,
+            dex: r.dex,
+          }),
         ),
       );
       const add = (pick: (x: typeof parts[number]) => number) =>
@@ -7646,11 +7884,18 @@ async function handleGenerate(ctx: Context, presetTokenId?: string): Promise<voi
         txUrls: [...closeTx].map((h) => txUrl(chainId, h)),
       });
     } else {
-      caption = escHtml(
-        `${pos.label ?? 'LP'} ${siblings.length > 1 ? `🪜×${siblings.length}` : `#${pos.tokenId}`} · ${pos.protocol.toUpperCase()}\n` +
-          `${pnl.pnlUsd >= 0 ? '+' : ''}${formatUsd(pnl.pnlUsd)}` +
-          (pnl.pnlPct != null ? ` (${pnl.pnlPct >= 0 ? '+' : ''}${pnl.pnlPct.toFixed(2)}%)` : ''),
-      );
+      const lo = cardPos.tickLower, hi = cardPos.tickUpper;
+      caption = liveCaption({
+        name: pos.label ?? 'LP',
+        tag: siblings.length > 1 ? `🪜×${siblings.length}` : `#${pos.tokenId}`,
+        protocol: pos.protocol,
+        chain: CHAINS[chainId]?.name ?? String(chainId),
+        valueUsd: pnl.currentValueUsd,
+        pnlUsd: pnl.pnlUsd,
+        pnlPct: pnl.pnlPct,
+        feesUsd: pnl.unclaimedFeesUsd + pnl.feesClaimedUsd,
+        inRange: currentTick == null || lo == null || hi == null ? null : currentTick >= lo && currentTick < hi,
+      });
     }
 
     await ctx.replyWithPhoto(new InputFile(png, `pnl-${tokenId}.png`), {

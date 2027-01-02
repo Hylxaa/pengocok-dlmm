@@ -43,7 +43,24 @@ export function normalizeRpcInput(input) {
   try { u = new URL(t); } catch { throw new Error("Format tidak valid. Kirim URL RPC (https://...) atau API key Helius."); }
   if (u.protocol !== "https:") throw new Error("RPC harus pakai https://");
   if (u.username || u.password) throw new Error("URL dengan user:password tidak didukung.");
+  if (!isPublicRpcHost(u.hostname)) throw new Error("RPC harus domain publik (bukan IP / localhost).");
   return u.href;
+}
+
+/**
+ * RPC hosts must be public domain names. IP literals, localhost and internal suffixes are
+ * refused so the RPC field can never point the bot at services on the VPS or its network.
+ * (The worker's systemd unit also blocks private / loopback IPs at the network level.)
+ */
+export function isPublicRpcHost(hostname) {
+  const h = String(hostname || "").toLowerCase().replace(/\.$/, "");
+  if (!h || h.length > 253) return false;
+  if (h.startsWith("[") || h.includes(":")) return false; // IPv6 literal
+  if (/^[0-9.]+$/.test(h)) return false; // IPv4 literal (also 127.1, 2130706433)
+  if (/^0x[0-9a-f]+$/i.test(h)) return false; // hex IPv4
+  if (!h.includes(".")) return false; // single label (localhost, intranet names)
+  if (/(^|\.)(localhost|local|internal|lan|home|intranet|corp|localdomain)$/.test(h)) return false;
+  return /^[a-z0-9.-]+$/.test(h);
 }
 
 /** Display form that never shows the API key. */
@@ -67,6 +84,13 @@ export function looksLikeRpcInput(text) {
 export function poolUrls() {
   const { rpcs } = read();
   if (rpcs.length) return rpcs.map((r) => r.url);
+  return envUrls();
+}
+
+/** Env pool: RPC_URLS (comma list, e.g. RPCs shared by the admin) or RPC_URL. */
+function envUrls() {
+  const list = String(process.env.RPC_URLS || "").split(",").map((s) => s.trim()).filter((s) => /^https:\/\//.test(s));
+  if (list.length) return list.slice(0, MAX_RPCS);
   return process.env.RPC_URL ? [process.env.RPC_URL] : [];
 }
 
@@ -110,7 +134,7 @@ export function markHealthy(url) {
 
 export function listRpcs() {
   const { rpcs } = read();
-  return { rpcs: rpcs.map((r) => ({ ...r })), envFallback: !rpcs.length && Boolean(process.env.RPC_URL) };
+  return { rpcs: rpcs.map((r) => ({ ...r })), envFallback: !rpcs.length && envUrls().length > 0, shared: process.env.PULSE_SHARED_RPC === "1" };
 }
 
 /**

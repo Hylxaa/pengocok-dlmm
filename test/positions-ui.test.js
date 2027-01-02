@@ -62,7 +62,7 @@ test("detail buttons match the reference layout and fit Telegram limits", () => 
   const rows = pos.detailButtons(P);
   assert.deepEqual(rows.map((r) => r.map((b) => b.text)), [
     ["💸 Claim"], ["🚪 Exit", "🚪 Exit & Sell"], ["🔄 Reposition", "🔁 Withdraw & Add"],
-    ["🎯 TP / SL", "🖼️ Card", "🙈 Private"], ["🌊 Meteora", "🔍 Solscan"], ["⬅️ List", "◎", "🔄 Refresh"],
+    ["🎯 TP / SL", "🖼️ Card", "Private"], ["🌊 Meteora", "🔍 Solscan"], ["⬅️ List", "◎", "🔄 Refresh"],
   ]);
   assert.equal(rows[2][1].callback_data, `flip:m:${A}`);
   assert.ok(!rows.flat().some((b) => /Flip|More/.test(b.text)), "no Flip / More buttons");
@@ -304,3 +304,13 @@ test("exit prompt is short and pro: value, PnL, one line on what happens", () =>
   assert.equal(pos.exitPrompt(p, false).split("\n").at(-1), "Withdraw 100% + claim + close, token tetap di wallet");
 });
 
+
+test("live card caption is short and pro: title, value, PnL, fees, range", async () => {
+  const { cardCaption } = await import("../bot/positions.js");
+  const t = cardCaption({ pool_name: "$LEANBOY-SOL", value_usd: 657.2, pnl_usd: 20.07, pnl_pct: 3.15, unclaimed_fees_usd: 4.1, in_range: true });
+  assert.match(t, /^📈 <b>.*LEANBOY-SOL<\/b> · DLMM\n────────────\n/);
+  assert.match(t, /PnL {7}<b>\+?\$20\.07 \(\+3\.15%\)<\/b>/);
+  assert.match(t, /Range {5}🟢 in range/);
+  assert.doesNotMatch(t, /— PnL|PnL:/);
+  assert.match(cardCaption({ pool_name: "X-SOL", pnl_usd: -1, pnl_pct: -1, in_range: false }), /^📉[\s\S]*🔴 out of range/);
+});

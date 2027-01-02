@@ -62,7 +62,7 @@ const BG_BUTTONS = () => [
     const k = kind === "win" ? "w" : "l";
     return [
       { text: `📤 ${KIND_LABEL[kind]}`, callback_data: `set:bgup:${k}` },
-      { text: "👁️ Preview", callback_data: `set:bgpv:${k}` },
+      { text: "Preview", callback_data: `set:bgpv:${k}` },
       ...(customBackgroundPath(kind) ? [{ text: "♻️ Reset", callback_data: `set:bgrs:${k}` }] : []),
     ];
   }),

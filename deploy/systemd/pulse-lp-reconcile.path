@@ -1,0 +1,12 @@
+[Unit]
+Description=Pulse LP: start / stop user workers when the access list changes
+
+[Path]
+PathChanged=/var/lib/pulse-lp-gw/access.json
+# admin RPC edits refresh the shared RPC files
+PathChanged=/var/lib/private/pulse-lp-users/ADMIN_ID/rpcs.json
+PathChanged=/var/lib/private/pulse-lp-users/ADMIN_ID/evm-data/rpcs.json
+Unit=pulse-lp-reconcile.service
+
+[Install]
+WantedBy=multi-user.target

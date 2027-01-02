@@ -312,6 +312,21 @@ export function maskRpc(url: string): string {
 }
 
 const ALCHEMY_KEY = /^[A-Za-z0-9_-]{20,48}$/;
+
+/**
+ * RPC hosts must be public domain names: no IP literals, localhost or internal suffixes, so the
+ * RPC field can never point the bot at services on the VPS. Same rule as the Solana side.
+ */
+export function isPublicRpcHost(hostname: string): boolean {
+  const h = String(hostname || '').toLowerCase().replace(/\.$/, '');
+  if (!h || h.length > 253) return false;
+  if (h.startsWith('[') || h.includes(':')) return false;
+  if (/^[0-9.]+$/.test(h)) return false;
+  if (/^0x[0-9a-f]+$/i.test(h)) return false;
+  if (!h.includes('.')) return false;
+  if (/(^|\.)(localhost|local|internal|lan|home|intranet|corp|localdomain)$/.test(h)) return false;
+  return /^[a-z0-9.-]+$/.test(h);
+}
 const HEX64 = /^(0x)?[0-9a-fA-F]{64}$/;
 
 /** True for text the RPC prompt accepts: https URL or a bare Alchemy key (never a 64-hex). */
@@ -363,6 +378,7 @@ export async function addRpcInput(input: string, fetchImpl: FetchLike = fetch): 
   if (/^https:\/\//i.test(t)) {
     const u = new URL(t);
     if (u.username || u.password) throw new Error('URL dengan user:password tidak didukung.');
+    if (!isPublicRpcHost(u.hostname)) throw new Error('RPC harus domain publik (bukan IP / localhost).');
     candidates = [{ url: u.href }];
   } else if (ALCHEMY_KEY.test(t)) {
     candidates = SUPPORTED_CHAIN_IDS.map((id) => ({ url: `https://${ALCHEMY_NET[id]}.g.alchemy.com/v2/${t}`, chainId: id }));

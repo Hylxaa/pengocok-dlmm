@@ -69,6 +69,7 @@ import {
   formatCompactRange,
   formatEthVal,
   formatMcapRange,
+  formatMcapCompact,
   isStableSymbol,
   mcapAtOrientedPrice,
   orientedPriceAtTick,
@@ -1694,6 +1695,12 @@ export function poolKey0IsHooked(key: V4PoolKey | undefined): boolean {
   return !!key && key.hooks.toLowerCase() !== ZERO;
 }
 
+/** Mcap band of one rung, always low–high: "1.02M–1.59M". */
+export function ladderMcapBand(a: number | null, b: number | null, fallback = '?'): string {
+  if (a == null || b == null) return fallback;
+  return `${formatMcapCompact(Math.min(a, b))}–${formatMcapCompact(Math.max(a, b))}`;
+}
+
 export async function describeV4MintPreview(params: {
   chainId: SupportedChainId;
   poolId: Hex;
@@ -1706,6 +1713,10 @@ export async function describeV4MintPreview(params: {
   edgeBufferPercent?: number;
   strategy?: LiquidityStrategy;
   rungs?: number;
+  /** exact deposit (reposition: what the exit returns) instead of the wallet size prefs */
+  amountRaw?: bigint;
+  /** label next to the deposit, e.g. "hasil exit" */
+  sizeLabel?: string;
 }): Promise<MintPreviewResult> {
   const pool = await loadV4Pool(params.chainId, params.poolKey);
   const wrapped = CHAINS[params.chainId].wrapped;
@@ -1715,21 +1726,24 @@ export async function describeV4MintPreview(params: {
     (!isToken0 && params.poolKey.currency1.toLowerCase() === ZERO);
   const effToken = depositIsNative ? wrapped : params.depositToken;
   const depMeta = await getTokenMeta(params.chainId, effToken);
-  const eff = await getEffectiveDepositBalance(params.chainId, effToken);
-  const amount = resolveDepositAmount(eff.effective, {
-    sizeMode: params.sizeMode ?? 'percent',
-    balancePercent: params.balancePercent,
-    fixedAmountHuman: params.fixedAmountHuman ?? 0.1,
-    decimals: depMeta.decimals,
-    symbol: depMeta.symbol,
-  });
+  const amount =
+    params.amountRaw != null && params.amountRaw > 0n
+      ? params.amountRaw
+      : resolveDepositAmount((await getEffectiveDepositBalance(params.chainId, effToken)).effective, {
+          sizeMode: params.sizeMode ?? 'percent',
+          balancePercent: params.balancePercent,
+          fixedAmountHuman: params.fixedAmountHuman ?? 0.1,
+          decimals: depMeta.decimals,
+          symbol: depMeta.symbol,
+        });
   const amountHuman = humanToFloat(amount, depMeta.decimals);
   const px = (await getTokenPriceUsd(params.chainId, effToken)) ?? 0;
   const valueUsd = amountHuman * px;
   const sizeLabel =
-    (params.sizeMode ?? 'percent') === 'fixed'
+    params.sizeLabel ??
+    ((params.sizeMode ?? 'percent') === 'fixed'
       ? `${params.fixedAmountHuman ?? 0.1} fixed`
-      : `${params.balancePercent}%`;
+      : `${params.balancePercent}%`);
 
   const { tickLower, tickUpper, side } = computeSingleSidedRange({
     currentTick: pool.tick,
@@ -1861,10 +1875,9 @@ export async function describeV4MintPreview(params: {
           const v = orientedPriceAtTick({ ...tickParams, tick, orientation }).value;
           return spotO > 0 ? Math.abs(1 - v / spotO) * 100 : 0;
         };
-        const mcapAt = (tick: number): string => {
+        const mcapNum = (tick: number): number | null => {
           const op = orientedPriceAtTick({ ...tickParams, tick, orientation });
-          const m = mcapAtOrientedPrice({ orientedPrice: op.value, quoteUsd: qUsd, baseSupplyHuman: supplyHuman });
-          return m != null ? formatMcapRange(m, m).split('–')[0]!.replace(/\s*mcap\s*$/i, '').trim() : `t${tick}`;
+          return mcapAtOrientedPrice({ orientedPrice: op.value, quoteUsd: qUsd, baseSupplyHuman: supplyHuman });
         };
         const nearOf = (r: LadderRung) => (side === 'below' ? r.tickUpper : r.tickLower);
         const farOf = (r: LadderRung) => (side === 'below' ? r.tickLower : r.tickUpper);
@@ -1875,8 +1888,10 @@ export async function describeV4MintPreview(params: {
         const lines = rungs.map((r, i) => {
           const lo = pctAt(nearOf(r));
           const hi = pctAt(farOf(r));
-          const [mNear, mFar] = [mcapAt(nearOf(r)), mcapAt(farOf(r))];
-          const band = side === 'below' ? `${mFar}–${mNear}` : `${mNear}–${mFar}`;
+          // Always low → high mcap (e.g. 1.02M–1.59M). Tick side depends on token order, so the
+          // near/far ticks alone would print it backwards when the deposit is token0.
+          const mA = mcapNum(nearOf(r)), mB = mcapNum(farOf(r));
+          const band = ladderMcapBand(mA, mB, `t${nearOf(r)}–t${farOf(r)}`);
           return ` ${i + 1}  ${lo.toFixed(1)}–${hi.toFixed(1)}%  ${fmtAmt(r.amount)} ${depMeta.symbol}  ${band}`;
         });
         // Size-weighted midpoint of each band.

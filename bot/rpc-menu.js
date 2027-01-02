@@ -7,10 +7,11 @@ import { getSession, resetSession } from "./session.js";
 const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;" })[c]);
 
 export function rpcText(health = null, now = Date.now()) {
-  const { rpcs, envFallback } = listRpcs();
+  const { rpcs, envFallback, shared } = listRpcs();
   const lines = [`🌐 <b>RPC</b> · ${rpcs.length}/${MAX_RPCS} saved · 🔄 rolling`, "━━━━━━━━━━━━━━━━━━━━━━"];
   if (!rpcs.length) {
-    lines.push(envFallback ? "<i>Belum ada RPC tersimpan. Sementara pakai RPC default dari VPS.</i>" : "<i>Belum ada RPC. Tekan ➕ Add RPC.</i>");
+    lines.push(shared && envFallback ? "🔗 <i>Pakai RPC dari admin. Add RPC sendiri kalau mau ganti.</i>"
+      : envFallback ? "<i>Belum ada RPC tersimpan. Sementara pakai RPC default dari VPS.</i>" : "<i>Belum ada RPC. Tekan ➕ Add RPC.</i>");
   }
   rpcs.forEach((r, i) => {
     const s = rpcStats(r.url);

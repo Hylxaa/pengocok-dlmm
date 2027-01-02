@@ -8,9 +8,7 @@ export function isAllowed(userId: number | undefined): boolean {
 
 export async function requireAuth(ctx: Context): Promise<boolean> {
   const id = ctx.from?.id;
-  if (!isAllowed(id)) {
-    await ctx.reply('⛔ Unauthorized. This bot is private.');
-    return false;
-  }
+  // Outsiders get no reaction at all: no reply, no callback answer (nothing to probe).
+  if (!isAllowed(id)) return false;
   return true;
 }

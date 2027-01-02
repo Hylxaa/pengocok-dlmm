@@ -606,6 +606,9 @@ export async function describeMintPreview(params: {
   protocol?: 'v3' | 'v4';
   poolKey?: import('./v4.js').V4PoolKey;
   poolId?: import('viem').Hex;
+  /** exact deposit (reposition: what the exit returns) instead of the wallet size prefs */
+  amountRaw?: bigint;
+  sizeLabel?: string;
 }): Promise<MintPreviewResult> {
   if (params.protocol === 'v4' && params.poolKey && params.poolId) {
     const { describeV4MintPreview } = await import('./v4.js');
@@ -621,26 +624,32 @@ export async function describeMintPreview(params: {
       edgeBufferPercent: params.edgeBufferPercent,
       strategy: params.strategy,
       rungs: params.rungs,
+      amountRaw: params.amountRaw,
+      sizeLabel: params.sizeLabel,
     });
   }
 
   const pool = await loadPool(params.chainId, params.poolAddress as Address);
   const depMeta = await getTokenMeta(params.chainId, params.depositToken);
   const eff = await getEffectiveDepositBalance(params.chainId, params.depositToken);
-  const amount = resolveDepositAmount(eff.effective, {
-    sizeMode: params.sizeMode ?? 'percent',
-    balancePercent: params.balancePercent,
-    fixedAmountHuman: params.fixedAmountHuman ?? 0.1,
-    decimals: depMeta.decimals,
-    symbol: depMeta.symbol,
-  });
+  const amount =
+    params.amountRaw != null && params.amountRaw > 0n
+      ? params.amountRaw
+      : resolveDepositAmount(eff.effective, {
+          sizeMode: params.sizeMode ?? 'percent',
+          balancePercent: params.balancePercent,
+          fixedAmountHuman: params.fixedAmountHuman ?? 0.1,
+          decimals: depMeta.decimals,
+          symbol: depMeta.symbol,
+        });
   const amountHuman = humanToFloat(amount, depMeta.decimals);
   const px = (await getTokenPriceUsd(params.chainId, params.depositToken)) ?? 0;
   const valueUsd = amountHuman * px;
   const sizeLabel =
-    (params.sizeMode ?? 'percent') === 'fixed'
+    params.sizeLabel ??
+    ((params.sizeMode ?? 'percent') === 'fixed'
       ? `${params.fixedAmountHuman ?? 0.1} fixed`
-      : `${params.balancePercent}%`;
+      : `${params.balancePercent}%`);
 
   const isToken0 = pool.token0.address.toLowerCase() === params.depositToken.toLowerCase();
   const { tickLower, tickUpper, side } = computeSingleSidedRange({
