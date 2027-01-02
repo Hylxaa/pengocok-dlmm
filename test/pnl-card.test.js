@@ -55,3 +55,10 @@ test("card renders in SOL mode (long SOL amounts fit) and in USD mode", async ()
   const usd = await card.renderPnlCard({ ...base, unit: "usd", pnlUsd: -2.94, depositUsd: 604.45, exitValueUsd: 601.51, feesUsd: 9.46 });
   for (const b of [sol, usd]) assert.equal(b.subarray(1, 4).toString(), "PNG");
 });
+
+test("private card renders without money stats", async () => {
+  const { renderPnlCard } = await import("../bot/pnl-card.js");
+  const candles = Array.from({ length: 20 }, (_, i) => ({ t: 1_800_000_000 + i * 60, o: 1, h: 1.1, l: 0.9, c: 1 + i / 100 }));
+  const png = await renderPnlCard({ private: true, win: true, pair: "X-SOL", pnlUsd: 18.42, pnlPct: 3.15, depositUsd: 584.2, exitValueUsd: 602.62, feesUsd: 6.11, durationText: "1j", strategy: "SPOT", bins: 69, candles, entryTime: candles[2].t, exitTime: candles.at(-1).t, entryPrice: 1, exitPrice: 1.19 });
+  assert.ok(png.length > 10_000);
+});

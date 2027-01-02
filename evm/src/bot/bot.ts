@@ -2136,6 +2136,17 @@ export function createBot(): Bot {
     if (rendered?.hasPositions) await startLiveList(ctx, ctx.chat!.id, messageId);
   });
 
+  // Private toggle on the position detail (same as the Solana side): hides money on the
+  // detail, the PnL card and its caption; only percentages show.
+  bot.callbackQuery(/^priv:(v3|v4):(uni|pcs):(\d+)$/, async (ctx) => {
+    if (!(await requireAuth(ctx)) || !ctx.chat) return;
+    const on = !getUserPrefs(ctx.from!.id).privateMode;
+    setUserPrefs(ctx.from!.id, { privateMode: on });
+    await ctx.answerCallbackQuery({ text: on ? 'Private on' : 'Private off' });
+    const s = syncSessionFromPrefs(ctx.from!.id);
+    await showPositionDetail(ctx, s.chainId, ctx.match![1] as 'v3' | 'v4', parseDexCode(ctx.match![2]), BigInt(ctx.match![3]!));
+  });
+
   bot.callbackQuery(/^pos:(v3|v4):(uni|pcs):(\d+)$/, async (ctx) => {
     if (!(await requireAuth(ctx)) || !ctx.chat) return;
     stopLiveRangeSession(ctx.chat.id);
@@ -7151,6 +7162,16 @@ async function startLiveList(ctx: Context, chatId: number, messageId: number): P
   );
 }
 
+/** Private mode (per user): money hidden, percentages shown. */
+function isPrivateView(ctx: Context): boolean {
+  return ctx.from ? getUserPrefs(ctx.from.id).privateMode === true : false;
+}
+
+/** Replace every dollar amount ($1,234.56 / -$4.21 / +$2 / $1.2k) with •••. */
+export function maskMoney(text: string): string {
+  return text.replace(/[+\-−]?\$\s?[0-9][0-9.,]*(?:\s?[kKmMbB](?![a-zA-Z]))?/g, '•••');
+}
+
 async function showPositionDetail(
   ctx: Context,
   chainId: SupportedChainId,
@@ -7265,8 +7286,11 @@ async function showPositionDetail(
     .text('🔄 Refresh', `pos:${id}`)
     .row()
     .text(canFlip ? `🔀 Flip (${(fill!.filled * 100).toFixed(0)}%)` : '🔀 Flip', canFlip ? `flip:${id}` : `noflip:${id}`)
-    .text('🎯 Set TP/SL', `tpset:${id}`);
+    .text('🎯 Set TP/SL', `tpset:${id}`)
+    .text(isPrivateView(ctx) ? 'Show' : 'Private', `priv:${id}`);
 
+  // Private: every dollar amount on the detail screen is masked, percentages stay.
+  if (isPrivateView(ctx)) text = maskMoney(text);
   const opts = { reply_markup: kb, link_preview_options: { is_disabled: true } };
   if (asReply) await ctx.reply(text, opts);
   else await ctx.editMessageText(text, opts);
@@ -7858,12 +7882,14 @@ async function handleGenerate(ctx: Context, presetTokenId?: string): Promise<voi
       const live = await listPositionsFast(chainId).catch(() => []);
       currentTick = live.find((o) => siblings.some((r) => r.tokenId === o.tokenId.toString()))?.currentTick ?? null;
     }
+    const priv = isPrivateView(ctx);
     const png = await buildEvmPnlCard({
       chainId,
       rows: siblings,
       pnl,
       exit: siblings.every((r) => r.status === 'closed'),
       currentTick,
+      private: priv,
     }).catch(async (e) => {
       console.warn('[generate] dlmm card failed, old card', e instanceof Error ? e.message : String(e));
       return renderPnlCard({ pos: cardPos, pnl });
@@ -7895,8 +7921,10 @@ async function handleGenerate(ctx: Context, presetTokenId?: string): Promise<voi
         pnlPct: pnl.pnlPct,
         feesUsd: pnl.unclaimedFeesUsd + pnl.feesClaimedUsd,
         inRange: currentTick == null || lo == null || hi == null ? null : currentTick >= lo && currentTick < hi,
+        private: priv,
       });
     }
+    if (priv && allClosed) caption = maskMoney(caption);
 
     await ctx.replyWithPhoto(new InputFile(png, `pnl-${tokenId}.png`), {
       caption,

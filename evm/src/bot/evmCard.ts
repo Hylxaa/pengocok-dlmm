@@ -23,6 +23,8 @@ export async function buildEvmPnlCard(params: {
   exitLabel?: string;
   /** live pool tick when the position is still open */
   currentTick?: number | null;
+  /** private card: money hidden, only the percentage */
+  private?: boolean;
 }): Promise<Buffer> {
   const { chainId, rows, pnl, exit } = params;
   const head = rows[0]!;
@@ -102,6 +104,7 @@ export async function buildEvmPnlCard(params: {
     rangeLow,
     rangeHigh,
     closedAt: wibStamp(closedMs),
+    private: params.private === true,
   });
 }
 

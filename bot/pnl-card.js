@@ -236,6 +236,9 @@ function drawChart(ctx, x, y, w, h, { win, candles, entryTime, exitTime, entryPr
  * unit "sol" shows PnL / deposit / exit value / fees in SOL (the *Sol fields); default USD.
  * -> PNG Buffer. Throws when rendering fails (caller falls back to text).
  */
+/** Stats that show money; hidden on a private card. */
+const MONEY_STATS = new Set(["DEPOSIT", "EXIT VALUE", "FEES"]);
+
 export async function renderPnlCard(o) {
   ensureFonts();
   const sol = o.unit === "sol";
@@ -280,15 +283,20 @@ export async function renderPnlCard(o) {
   ctx.fillStyle = "#FFFFFF"; ctx.font = `600 40px ${FONT}`;
   ctx.fillText(String(o.pair || "?").slice(0, 18), 71, 164);
 
-  const big = sol ? `${pnlV >= 0 ? "+" : "-"}${Math.abs(pnlV).toFixed(4)} SOL` : `${pnlV >= 0 ? "+" : "-"}$${Math.abs(pnlV).toFixed(2)}`;
+  // Private card: no money at all, the percentage becomes the big number.
+  const priv = o.private === true;
+  const pctText = `${Number(o.pnlPct) >= 0 ? "+" : ""}${(Number(o.pnlPct) || 0).toFixed(2)}%`;
+  const big = priv ? pctText : sol ? `${pnlV >= 0 ? "+" : "-"}${Math.abs(pnlV).toFixed(4)} SOL` : `${pnlV >= 0 ? "+" : "-"}$${Math.abs(pnlV).toFixed(2)}`;
   // PnL: label, big number (a bit bigger than the reference), percent
   ctx.fillStyle = LABEL; ctx.font = `400 17px ${FONT}`;
-  ctx.fillText(sol ? "PNL (SOL)" : "PNL (USD)", 53, 208);
+  ctx.fillText(priv ? "PNL" : sol ? "PNL (SOL)" : "PNL (USD)", 53, 208);
   ctx.fillStyle = color;
   fitFont(ctx, big, 700, 62, 520);
   ctx.fillText(big, 56, 276);
-  ctx.font = `600 30px ${FONT}`;
-  ctx.fillText(`${Number(o.pnlPct) >= 0 ? "+" : ""}${(Number(o.pnlPct) || 0).toFixed(2)}%`, 53, 322);
+  if (!priv) {
+    ctx.font = `600 30px ${FONT}`;
+    ctx.fillText(pctText, 53, 322);
+  }
 
   const stats = [
     ["DEPOSIT", (sol ? o.depositSol : o.depositUsd) != null ? amt(sol ? o.depositSol : o.depositUsd) : "—"],
@@ -297,7 +305,7 @@ export async function renderPnlCard(o) {
     ["DURATION", o.durationText || "—"],
     ["STRATEGY", o.strategy || "—"],
     [o.binsLabel || "BINS", o.bins != null ? String(o.bins) : "—"],
-  ];
+  ].filter(([k]) => !priv || !MONEY_STATS.has(k));
   // stats: 2 columns x 3 rows, thin divider under each row
   stats.forEach(([k, v], i) => {
     const sx = i % 2 ? 309 : 68, row = Math.floor(i / 2), sy = 368 + row * 80;
@@ -307,7 +315,7 @@ export async function renderPnlCard(o) {
     ctx.fillText(String(v).slice(0, 14), sx, sy + 33);
   });
   ctx.strokeStyle = "rgba(255,255,255,0.32)"; ctx.lineWidth = 1.5;
-  for (const yy of [424, 504]) { ctx.beginPath(); ctx.moveTo(52, yy); ctx.lineTo(548, yy); ctx.stroke(); }
+  for (const yy of [424, 504].slice(0, Math.ceil(stats.length / 2) - 1)) { ctx.beginPath(); ctx.moveTo(52, yy); ctx.lineTo(548, yy); ctx.stroke(); }
 
   // right side
   pill(ctx, o.exitLabel || "MANUAL EXIT", W - 48, 36, { size: 17, alignRight: true, fill: "rgba(0,0,0,0.25)" });

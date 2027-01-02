@@ -90,3 +90,18 @@ it('live card caption: same pro layout as Solana (value, PnL, fees, range)', () 
   assert.match(loss, /^📉[\s\S]*PnL {7}<b>-\$10\.00 \(-10\.00%\)<\/b>[\s\S]*🔴 out of range$/);
   assert.doesNotMatch(liveCaption({ name: 'Y', tag: '#2', protocol: 'v4', chain: 'BSC', valueUsd: 1, pnlUsd: 0, pnlPct: null, feesUsd: 0, inRange: null }), /Range/);
 });
+
+describe('private mode', () => {
+  it('live caption: no Value / Fees, PnL shows only the percent', async () => {
+    const { liveCaption } = await import('../src/bot/txLinks.js');
+    const c = liveCaption({ name: 'NANA', tag: '🪜×3', protocol: 'v4', chain: 'Robinhood', valueUsd: 262.34, pnlUsd: 12.34, pnlPct: 4.94, feesUsd: 3.1, inRange: true, private: true });
+    assert.equal(c.includes('$'), false);
+    assert.match(c, /PnL {7}<b>\+4\.94%<\/b>/);
+    assert.equal(/Value|Fees/.test(c), false);
+  });
+
+  it('maskMoney hides every dollar amount and keeps percentages', async () => {
+    const { maskMoney } = await import('../src/bot/bot.js');
+    assert.equal(maskMoney('Value $1,234.56 · PnL -$4.21 (-1.68%) · fee +$2 · tvl $40.5k'), 'Value ••• · PnL ••• (-1.68%) · fee ••• · tvl •••');
+  });
+});

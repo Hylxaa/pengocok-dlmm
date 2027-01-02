@@ -71,14 +71,18 @@ export function liveCaption(p: {
   pnlPct: number | null;
   feesUsd: number;
   inRange: boolean | null;
+  /** private: money hidden, only the percentage */
+  private?: boolean;
 }): string {
-  const pct = p.pnlPct == null ? '' : ` (${p.pnlPct >= 0 ? '+' : ''}${p.pnlPct.toFixed(2)}%)`;
+  const pctRaw = p.pnlPct == null ? null : `${p.pnlPct >= 0 ? '+' : ''}${p.pnlPct.toFixed(2)}%`;
+  const pct = pctRaw == null ? '' : ` (${pctRaw})`;
+  const priv = p.private === true;
   return [
     `${p.pnlUsd < 0 ? '📉' : '📈'} <b>${escHtml(p.name)}</b> ${escHtml(p.tag)} · ${escHtml(p.protocol.toUpperCase())} · ${escHtml(p.chain)}`,
     '────────────',
-    `Value     <b>${usd(p.valueUsd)}</b>`,
-    `PnL       <b>${p.pnlUsd > 0 ? '+' : ''}${usd(p.pnlUsd)}${pct}</b>`,
-    `Fees      ${usd(p.feesUsd)}`,
+    priv ? null : `Value     <b>${usd(p.valueUsd)}</b>`,
+    priv ? `PnL       <b>${pctRaw ?? '—'}</b>` : `PnL       <b>${p.pnlUsd > 0 ? '+' : ''}${usd(p.pnlUsd)}${pct}</b>`,
+    priv ? null : `Fees      ${usd(p.feesUsd)}`,
     p.inRange == null ? null : `Range     ${p.inRange ? '🟢 in range' : '🔴 out of range'}`,
   ]
     .filter((x) => x != null)

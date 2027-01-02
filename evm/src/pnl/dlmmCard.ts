@@ -40,6 +40,8 @@ export type Candle = { t: number; o: number; h: number; l: number; c: number };
 export type EvmCardInput = {
   pair: string;
   subtitle?: string | null;
+  /** private card: money hidden, only the percentage */
+  private?: boolean;
   /** protocol pill next to the brand (V4 / V3 / PCS V3) */
   kindLabel?: string | null;
   /** chain name shown in a pill at the top center (e.g. BASE) */
@@ -304,15 +306,20 @@ export async function renderEvmPnlCard(o: EvmCardInput): Promise<Buffer> {
   ctx.fillStyle = "#FFFFFF"; ctx.font = `600 40px ${FONT}`;
   ctx.fillText(o.pair.slice(0, 18), 71, 164);
 
-  const big = `${win ? "+" : "-"}$${Math.abs(o.pnlUsd).toFixed(2)}`;
+  // Private card: no money at all, the percentage becomes the big number.
+  const priv = o.private === true;
+  const pctText = `${(o.pnlPct ?? 0) >= 0 ? "+" : ""}${(o.pnlPct ?? 0).toFixed(2)}%`;
+  const big = priv ? pctText : `${win ? "+" : "-"}$${Math.abs(o.pnlUsd).toFixed(2)}`;
   // PnL: label, big number (a bit bigger than the reference), percent
   ctx.fillStyle = LABEL; ctx.font = `400 17px ${FONT}`;
-  ctx.fillText("PNL (USD)", 53, 208);
+  ctx.fillText(priv ? "PNL" : "PNL (USD)", 53, 208);
   ctx.fillStyle = color;
   fitFont(ctx, big, 700, 62, 520);
   ctx.fillText(big, 56, 276);
-  ctx.font = `600 30px ${FONT}`;
-  ctx.fillText(`${(o.pnlPct ?? 0) >= 0 ? "+" : ""}${(o.pnlPct ?? 0).toFixed(2)}%`, 53, 322);
+  if (!priv) {
+    ctx.font = `600 30px ${FONT}`;
+    ctx.fillText(pctText, 53, 322);
+  }
 
   const stats: [string, string][] = [
     ["DEPOSIT", o.depositUsd != null ? money(o.depositUsd) : "—"],
@@ -321,7 +328,7 @@ export async function renderEvmPnlCard(o: EvmCardInput): Promise<Buffer> {
     ["DURATION", o.durationText || "—"],
     ["STRATEGY", o.strategy || "—"],
     [o.binsLabel, o.bins ?? "—"],
-  ];
+  ].filter(([k]) => !priv || !["DEPOSIT", "EXIT VALUE", "FEES"].includes(k)) as [string, string][];
   // stats: 2 columns x 3 rows, thin divider under each row
   stats.forEach(([k, v], i) => {
     const sx = i % 2 ? 309 : 68, row = Math.floor(i / 2), sy = 368 + row * 80;
@@ -331,7 +338,7 @@ export async function renderEvmPnlCard(o: EvmCardInput): Promise<Buffer> {
     ctx.fillText(String(v).slice(0, 14), sx, sy + 33);
   });
   ctx.strokeStyle = "rgba(255,255,255,0.32)"; ctx.lineWidth = 1.5;
-  for (const yy of [424, 504]) { ctx.beginPath(); ctx.moveTo(52, yy); ctx.lineTo(548, yy); ctx.stroke(); }
+  for (const yy of [424, 504].slice(0, Math.ceil(stats.length / 2) - 1)) { ctx.beginPath(); ctx.moveTo(52, yy); ctx.lineTo(548, yy); ctx.stroke(); }
 
   // right side: exit pill, chain pill centered at the top (ROBINHOOD / BASE / BSC / ETHEREUM)
   pill(ctx, o.exitLabel, W - 48, 36, { size: 17, alignRight: true, fill: 'rgba(0,0,0,0.25)' });

@@ -75,6 +75,8 @@ export type UserPrefs = {
    * watcher should not open one on its own until the user asks for it.
    */
   autoFlip: boolean;
+  /** Private: position detail, PnL card and caption hide money, only percentages show */
+  privateMode?: boolean;
   /** fill % that arms the auto-flip (default 100 = only a fully filled bid) */
   autoFlipFillPercent: number;
   balancePercent: number;

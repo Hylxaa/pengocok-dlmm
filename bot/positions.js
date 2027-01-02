@@ -485,6 +485,7 @@ export async function cardData(p, { exit = false, exitLabel, unit = currentUnit(
     rangeHigh: num(p.range_price_high) > 0 ? num(p.range_price_high) : null,
     inRange: p.in_range == null ? null : p.in_range !== false,
     closedAt: `${new Date().toISOString().replace("T", " ").slice(0, 16)} UTC`,
+    private: isPrivate(),
   };
 }
 
@@ -584,12 +585,13 @@ export function repositionText(p, res) {
 export function cardCaption(p) {
   const u = unitView(p, currentUnit());
   const oor = p.in_range === false;
+  const priv = isPrivate();
   return [
     `${u.pnlRaw < 0 ? "📉" : "📈"} <b>${esc(positionName(p))}</b> · ${isPro(p) ? "DLMM PRO" : "DLMM"}`,
     "────────────",
-    `Value     <b>${esc(money(u.value))}</b>`,
-    `PnL       <b>${esc(money(u.pnl))} (${esc(signedPct(u.pct))})</b>`,
-    `Fees      ${esc(money(u.fees))}`,
+    priv ? null : `Value     <b>${esc(money(u.value))}</b>`,
+    priv ? `PnL       <b>${esc(signedPct(u.pct))}</b>` : `PnL       <b>${esc(money(u.pnl))} (${esc(signedPct(u.pct))})</b>`,
+    priv ? null : `Fees      ${esc(money(u.fees))}`,
     p.in_range == null ? null : `Range     ${oor ? "🔴 out of range" : "🟢 in range"}`,
   ].filter(Boolean).join("\n");
 }
