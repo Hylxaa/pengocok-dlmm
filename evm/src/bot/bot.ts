@@ -5022,7 +5022,8 @@ export function createBot(): Bot {
   const tokBusy = new Set<number>();
   const tokKb = (has: boolean, native: string, stable: string) => {
     const kb = new InlineKeyboard();
-    if (has) kb.text(`⚡ Swap all → ${native}`, 'evm:tok:cf:eth').text(`⚡ Swap all → ${stable}`, 'evm:tok:cf:usdg').row();
+    // ⚡ works like a zap: one tap sells, no confirm screen (bos).
+    if (has) kb.text(`⚡ Swap all → ${native}`, 'evm:tok:go:eth').text(`⚡ Swap all → ${stable}`, 'evm:tok:go:usdg').row();
     return kb.text('🔄 Refresh', 'evm:tok').text('⬅️ Menu', 'evm:menu');
   };
   const tokEdit = async (ctx: Context, html: string, kb: InlineKeyboard) => {
@@ -7758,8 +7759,8 @@ async function showPositionDetail(
   const stable = pairStableSymbol(chainId, p.token0, p.token1);
   const lineage = group.ladderId ? getFlipLineageFor(chainId, p.tokenId.toString()) : null;
   const canFlip = group.ladderId && ver === 'v4' && lineage?.side !== 'ask' && fill && fill.baseAcquired > 0n;
-  // Same layout as the friend bot: Claim | Exit, Zap → native | Zap → stable, Reposition | PnL card,
-  // ← Positions | Refresh. Flip + TP/SL stay available below.
+  // Claim | Exit, Zap → native | Zap → stable, Reposition | PnL card, Flip | Private,
+  // ← Positions | Set TP/SL | Refresh. Zap buttons close at once (no confirm).
   const kb = new InlineKeyboard()
     .text('💰 Claim fees', `claim:${id}`)
     .text(group.members.length > 1 ? '🚪 Exit rung' : '🚪 Exit', `close:${id}`)
@@ -7770,12 +7771,13 @@ async function showPositionDetail(
     .text('♻️ Reposition', `repo:${id}`)
     .text('📈 PnL card', `gen:${id}`)
     .row()
-    .text('← Positions', 'list:refresh')
-    .text('🔄 Refresh', `pos:${id}`)
-    .row()
+    // bos layout: Flip | Private, then ← Positions | Set TP/SL | Refresh.
     .text(canFlip ? `🔀 Flip (${(fill!.filled * 100).toFixed(0)}%)` : '🔀 Flip', canFlip ? `flip:${id}` : `noflip:${id}`)
+    .text(isPrivateView(ctx) ? 'Show' : 'Private', `priv:${id}`)
+    .row()
+    .text('← Positions', 'list:refresh')
     .text('🎯 Set TP/SL', `tpset:${id}`)
-    .text(isPrivateView(ctx) ? 'Show' : 'Private', `priv:${id}`);
+    .text('🔄 Refresh', `pos:${id}`);
 
   // Private: every dollar amount on the detail screen is masked, percentages stay.
   if (isPrivateView(ctx)) text = maskMoney(text);

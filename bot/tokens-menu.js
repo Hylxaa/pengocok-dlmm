@@ -78,7 +78,8 @@ async function show(msg, html, buttons) {
 }
 
 const listButtons = (has) => [
-  ...(has ? [[{ text: "⚡ Swap all → SOL", callback_data: "tok:cf:sol" }, { text: "⚡ Swap all → USDC", callback_data: "tok:cf:usdc" }]] : []),
+  // ⚡ works like a zap: one tap sells, no confirm screen (bos).
+  ...(has ? [[{ text: "⚡ Swap all → SOL", callback_data: "tok:go:sol" }, { text: "⚡ Swap all → USDC", callback_data: "tok:go:usdc" }]] : []),
   [{ text: "🔄 Refresh", callback_data: "tok" }, { text: "⬅️ Menu", callback_data: "menu" }],
 ];
 
