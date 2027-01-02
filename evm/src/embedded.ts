@@ -16,6 +16,8 @@ export type EvmEngine = {
   username: string;
   /** Queue an update; returns at once. Updates run one at a time in arrival order. */
   handleUpdate: (update: Update) => void;
+  /** Updates queued or still running (🔄 Restart waits for 0). */
+  pending: () => number;
   stop: () => void;
 };
 
@@ -31,9 +33,14 @@ export async function startEmbedded(): Promise<EvmEngine> {
   startVolumeAlertWatcher(bot);
 
   let lane: Promise<unknown> = Promise.resolve();
+  let inFlight = 0;
   const handleUpdate = (update: Update) => {
     const u = unprefixUpdate(update);
-    lane = lane.then(() => bot.handleUpdate(u)).catch((e) => console.error('[evm] handler error', e?.error ?? e));
+    inFlight += 1;
+    lane = lane
+      .then(() => bot.handleUpdate(u))
+      .catch((e) => console.error('[evm] handler error', e?.error ?? e))
+      .finally(() => { inFlight -= 1; });
   };
   const stop = () => {
     stopTpslWatcher();
@@ -42,5 +49,5 @@ export async function startEmbedded(): Promise<EvmEngine> {
     stopVolumeAlertWatcher();
   };
   console.log(`[evm] engine online in-process (@${bot.botInfo.username})`);
-  return { username: bot.botInfo.username, handleUpdate, stop };
+  return { username: bot.botInfo.username, handleUpdate, pending: () => inFlight, stop };
 }

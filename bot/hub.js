@@ -12,6 +12,8 @@ const DIR = process.env.STORE_DIR || ".";
 const MODE_FILE = path.join(DIR, "hub-mode.json");
 let _evm = null; // { handleUpdate(update) } from pulse-evm.js, null = Solana only
 export function setEvmEngine(engine) { _evm = engine; }
+/** EVM updates still queued or running (0 when the engine is off). */
+export const evmPending = () => (_evm?.pending ? _evm.pending() : 0);
 
 // Chain toggle left of 🏠 Home / 📊 Positions. It shows the chain a tap switches TO:
 // on EVM it reads "◎ SOL", on Solana "⟠ EVM". Logo + text so Telegram does not render the

@@ -5538,6 +5538,8 @@ async function replyEvmMenu(ctx: Context, edit = false): Promise<void> {
     .text('🔄 Swap', 'evm:swap').text('🌉 Bridge', 'evm:bridge').row()
     .text('🌐 RPC', 'evm:rpc').text('🪙 Tokens', 'evm:tok').row()
     .text('🔀 Switch ke ◎ Solana', 'hub:tog');
+  // 🔄 Restart (handled by the hub, Solana side): only when systemd brings the bot back.
+  if (process.env.INVOCATION_ID) kb.row().text('🔄 Restart bot', 'hub:rst');
   if (edit && ctx.callbackQuery) {
     try {
       await ctx.editMessageText(text, { reply_markup: kb });

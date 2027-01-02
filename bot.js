@@ -2,10 +2,11 @@ import "dotenv/config";
 import { log } from "./logger.js";
 import {
   startPolling, sendMessage, sendMessageWithButtons,
-  editMessageWithButtons, answerCallbackQuery, deleteMessage,
+  editMessageWithButtons, answerCallbackQuery, deleteMessage, busyActions, ackUpdates, stopPolling,
   sendHtmlWithReplyKeyboard, HOME_LABEL, POSITIONS_LABEL, SETTINGS_LABEL, setPreRoute,
 } from "./telegram.js";
-import { hubEnabled, routeUpdate, getMode, setMode, forwardToEvm, setEvmEngine, HUB_BUTTONS, HUB_TEXT, replyKeyboard } from "./bot/hub.js";
+import { hubEnabled, routeUpdate, getMode, setMode, forwardToEvm, setEvmEngine, evmPending, HUB_BUTTONS, HUB_TEXT, replyKeyboard } from "./bot/hub.js";
+import { canRestart, restartScreen } from "./bot/restart.js";
 import { startEvmEngine } from "./pulse-evm.js";
 import { getSession, resetSession } from "./bot/session.js";
 import { getWalletBalances } from "./engine/wallet.js";
@@ -44,11 +45,28 @@ const MENU_BUTTONS = [
 // Pulse LP: one bot for Solana + EVM. The Solana menu gets a way to the EVM engine.
 // Multi-user: the admin's worker (PULSE_ADMIN=1) also shows 👥 Access (handled by the gateway).
 const ADMIN_ROW = process.env.PULSE_ADMIN === "1" ? [[{ text: "👥 Access", callback_data: "acc" }]] : [];
+const RESTART_ROW = canRestart() ? [[{ text: "🔄 Restart bot", callback_data: "hub:rst" }]] : [];
 const menuButtons = () => [
   ...MENU_BUTTONS,
   ...(hubEnabled() ? [[{ text: "🔀 Switch ke ⟠ EVM", callback_data: "hub:tog" }]] : []),
   ...ADMIN_ROW,
+  ...RESTART_ROW,
 ];
+
+async function restartBot(msg, arg) {
+  const back = hubEnabled() && getMode() === "evm" ? "hub:evm" : "menu";
+  const busy = busyActions() + evmPending();
+  if (arg !== "go" || busy > 0) {
+    const s = restartScreen({ busy: arg === "go" ? busy : 0, back });
+    return editMessageWithButtons(s.text, msg.messageId, s.buttons);
+  }
+  await editMessageWithButtons("🔄 Restarting… back in ~15s", msg.messageId, []).catch(() => null);
+  log("bot", "restart requested from the menu");
+  stopPolling();
+  await ackUpdates();
+  setTimeout(() => process.exit(0), 300);
+  return null;
+}
 
 // Shows the persistent 🏠 Home / 📊 Positions keyboard under the chat input.
 async function installReplyKeyboard(text = "⌨️ Shortcut 🏠 Home, 📊 Positions dan ⚙️ Settings aktif di bawah kolom chat.") {
@@ -169,6 +187,7 @@ export const callbackHandlers = [
   } },
   { prefix: "bal", fn: (msg) => showBalance(msg.messageId) },
   { prefix: "cancel", fn: async (msg) => { resetSession(); return mainMenu(msg.messageId); } },
+  ...(canRestart() ? [{ prefix: "hub:rst", fn: (msg, arg) => restartBot(msg, arg) }] : []),
 ];
 
 registerDeployFlow({ commandHandlers, callbackHandlers, mainMenu });
@@ -183,7 +202,7 @@ registerFlipFlow({ commandHandlers, callbackHandlers });
 const WALLET_REQUIRED = "Wallet belum diimpor. Buka 👛 Wallet → ➕ Add Wallet dulu.";
 const walletlessCommands = new Set(["/start", "/menu", "/settings", "/history", "/cancel", "/wallet", "/rpc"]);
 const walletlessCallbacks = new Set(["menu", "set", "hist", "cancel"]);
-const walletless = (prefix) => walletlessCallbacks.has(prefix) || prefix.startsWith("set:") || prefix === "wal" || prefix.startsWith("wal:") || prefix === "rpc" || prefix.startsWith("rpc:");
+const walletless = (prefix) => walletlessCallbacks.has(prefix) || prefix === "hub:rst" || prefix.startsWith("set:") || prefix === "wal" || prefix.startsWith("wal:") || prefix === "rpc" || prefix.startsWith("rpc:");
 const walletConfigured = () => Boolean(activeAddress());
 
 async function onMessage(msg) {

@@ -288,6 +288,14 @@ let mainLane = Promise.resolve();
 const actionLanes = new Map();
 
 export const isSlowAction = (data) => SLOW_ACTION.test(String(data || ""));
+/** Transaction actions still running (🔄 Restart waits for 0). */
+export const busyActions = () => actionLanes.size;
+
+/** Confirm every update read so far, so a restart does not replay them (e.g. the restart tap). */
+export async function ackUpdates() {
+  if (!TOKEN) return;
+  await tgFetch(`${BASE}/getUpdates?offset=${_offset}&timeout=0`, { signal: AbortSignal.timeout(5000) }).catch(() => null);
+}
 
 export function laneKey(update) {
   const m = update.callback_query?.message;
