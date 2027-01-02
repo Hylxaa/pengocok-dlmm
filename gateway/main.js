@@ -6,7 +6,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
-import { inboundOwner, createRateLimiter, fileIdsOf, isTelegramId } from "./policy.js";
+import { inboundOwner, createRateLimiter, fileIdsOf, isTelegramId, presence } from "./policy.js";
 import { createAccessStore } from "./access.js";
 import { createQueues } from "./queues.js";
 import { startWorkerApi } from "./worker-api.js";
@@ -37,6 +37,23 @@ access.init();
 const queues = createQueues();
 const limit = createRateLimiter({ max: 30, windowMs: 10_000 });
 const filePaths = new Map(); // userId -> Set(file_path)
+
+// ─── last activity per user (👥 Access 🟢 / ⚫), saved so a restart keeps it ───
+const SEEN_FILE = path.join(DIR, "last-seen.json");
+const lastSeen = new Map();
+try {
+  for (const [id, t] of Object.entries(JSON.parse(fs.readFileSync(SEEN_FILE, "utf8")))) {
+    if (isTelegramId(id) && Number.isFinite(t)) lastSeen.set(id, t);
+  }
+} catch {}
+let seenDirty = false;
+function markSeen(id) { lastSeen.set(String(id), Date.now()); seenDirty = true; }
+setInterval(() => {
+  if (!seenDirty) return;
+  seenDirty = false;
+  const keep = Object.fromEntries([...lastSeen].filter(([id]) => access.allowed(id)));
+  try { fs.writeFileSync(SEEN_FILE, JSON.stringify(keep), { mode: 0o600 }); } catch {}
+}, 30_000).unref();
 
 // ─── worker keys (random per user; the worker never sees the real token) ───
 const keyFile = (id) => path.join(DIR, "keys", `${id}.key`);
@@ -71,8 +88,13 @@ function accessView() {
   const users = access.users();
   const lines = ["👥 <b>Access</b>", "────────────", `Admin     <code>${ADMIN}</code>`];
   if (!users.length) lines.push("No users yet.");
-  for (const u of users) lines.push(`• <code>${u.id}</code>${u.label ? ` · ${esc(u.label)}` : ""}${u.sharedRpc ? " · 🌐 Shared RPC" : ""}`);
-  lines.push("", `<i>${users.length}/9 users · ✅ = uses your RPC, no setup needed</i>`);
+  for (const u of users) {
+    const p = presence(lastSeen.get(u.id));
+    lines.push(`${p.dot} <code>${u.id}</code>${u.label ? ` · ${esc(u.label)}` : ""}${u.sharedRpc ? " · 🌐 Shared RPC" : ""}`);
+    lines.push(`   <i>${p.label}</i>`);
+  }
+  const online = users.filter((u) => presence(lastSeen.get(u.id)).dot === "🟢").length;
+  lines.push("", `<i>${users.length}/9 users · ${online} active now · ✅ = uses your RPC, no setup needed</i>`);
   const rows = [[{ text: "➕ Add ID", callback_data: "acc:add" }]];
   for (const u of users) {
     const name = u.label || u.id;
@@ -81,7 +103,7 @@ function accessView() {
       { text: "🗑", callback_data: `acc:rm:${u.id}` },
     ]);
   }
-  rows.push([{ text: "⬅️ Menu", callback_data: "menu" }]);
+  rows.push([{ text: "🔄 Refresh", callback_data: "acc:back" }, { text: "⬅️ Menu", callback_data: "menu" }]);
   return { text: lines.join("\n"), rows };
 }
 async function showAccess(messageId) {
@@ -172,6 +194,7 @@ async function poll() {
         const owner = inboundOwner(u);
         if (!owner || !access.allowed(owner)) continue; // silent: no reply, no answer
         if (!limit(owner)) continue;
+        markSeen(owner);
         if (access.isAdmin(owner) && (await adminUpdate(u).catch((e) => { log(`admin: ${e.message}`); return true; }))) continue;
         // Access menu belongs to the admin only: non-admins never reach it, not even their worker.
         if (u.callback_query && (u.callback_query.data === "acc" || u.callback_query.data.startsWith("acc:"))) continue;

@@ -126,3 +126,15 @@ export function fileIdsOf(update) {
   if (m.document?.file_id) ids.push(m.document.file_id);
   return ids.filter(Boolean);
 }
+
+/** Online window for the 👥 Access indicator: used the bot within the last 10 minutes. */
+export const ACTIVE_MS = 10 * 60_000;
+
+/** Pure: 🟢 active / ⚫ idle + a short "last active" label. */
+export function presence(lastSeenMs, now = Date.now(), windowMs = ACTIVE_MS) {
+  if (!Number.isFinite(lastSeenMs) || lastSeenMs <= 0) return { dot: "⚫", label: "never used" };
+  const ago = Math.max(0, now - lastSeenMs);
+  if (ago < windowMs) return { dot: "🟢", label: "active now" };
+  const m = Math.floor(ago / 60_000), h = Math.floor(m / 60), d = Math.floor(h / 24);
+  return { dot: "⚫", label: `last active ${d ? `${d}d` : h ? `${h}h` : `${m}m`} ago` };
+}

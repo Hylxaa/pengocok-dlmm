@@ -41,15 +41,20 @@ function toggleAutoCard(msg) {
 const SAMPLE = {
   pair: "SAMPLE-SOL", depositUsd: 270.5, feesUsd: 3.21,
   durationText: "1j 12m", strategy: "Bid-Ask", bins: 70, exitLabel: "PREVIEW", kindLabel: "DLMM", inRange: true,
+  // Smooth dip-and-recover shape (no zigzag), like a real bid-ask that filled and came back.
   candles: Array.from({ length: 60 }, (_, i) => {
-    const b = 1e-5 * (1 + 0.15 * Math.sin(i / 7) + i * 0.004);
-    return { t: 1_700_000_000 + i * 60, o: b, c: b * (1 + (i % 3 === 0 ? -0.01 : 0.012)), h: b * 1.02, l: b * 0.985 };
+    const px = (k) => 1e-5 * (1 + 0.12 * Math.sin(k / 9) - 0.18 * Math.exp(-(((k - 30) / 9) ** 2)) + k * 0.003);
+    const o = px(i - 1), c = px(i);
+    return { t: 1_700_000_000 + i * 60, o, c, h: Math.max(o, c) * 1.004, l: Math.min(o, c) * 0.996 };
   }),
   entryTime: 1_700_000_000 + 18 * 60, exitTime: 1_700_000_000 + 59 * 60,
 };
 SAMPLE.entryPrice = SAMPLE.candles[18].c;
+// range wraps the whole sample so the preview reads IN RANGE honestly
+SAMPLE.rangeLow = Math.min(...SAMPLE.candles.map((c) => c.c)) * 0.97;
+SAMPLE.rangeHigh = Math.max(...SAMPLE.candles.map((c) => c.c)) * 1.03;
 SAMPLE.exitPrice = SAMPLE.candles[59].c;
-const sampleFor = (kind) => kind === "lose"
+export const sampleFor = (kind) => kind === "lose"
   ? { ...SAMPLE, win: false, pnlUsd: -8.76, pnlPct: -3.24, exitValueUsd: 261.74 }
   : { ...SAMPLE, win: true, pnlUsd: 12.34, pnlPct: 4.56, exitValueUsd: 282.84 };
 

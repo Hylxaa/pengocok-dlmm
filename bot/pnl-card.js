@@ -121,24 +121,65 @@ function fitFont(ctx, text, weight, size, maxW, min = 40) {
   return s;
 }
 
-function drawChart(ctx, x, y, w, h, { win, candles, entryTime, exitTime, entryPrice, exitPrice, inRange, rangeLow, rangeHigh }) {
-  roundRect(ctx, x, y, w, h, 18);
-  ctx.fillStyle = "rgba(10,13,20,0.74)";
-  ctx.fill();
-  ctx.strokeStyle = "rgba(255,255,255,0.16)";
-  ctx.lineWidth = 1;
-  ctx.stroke();
+/** rgba() of a #RRGGBB colour. */
+const alpha = (hex, a) => `rgba(${parseInt(hex.slice(1, 3), 16)},${parseInt(hex.slice(3, 5), 16)},${parseInt(hex.slice(5, 7), 16)},${a})`;
 
+/**
+ * iPhone-style glass widget: the card background, blurred, inside a rounded panel, with a dark
+ * tint for contrast, a soft top highlight and a thin bright rim.
+ */
+function glassPanel(ctx, x, y, w, h, r, bg) {
+  ctx.save();
+  roundRect(ctx, x, y, w, h, r);
+  ctx.clip();
+  if (bg) {
+    ctx.filter = "blur(6px)";
+    bg();
+    ctx.filter = "none";
+  }
+  ctx.fillStyle = "rgba(16,18,26,0.16)";
+  ctx.fillRect(x, y, w, h);
+  const hl = ctx.createLinearGradient(0, y, 0, y + h);
+  hl.addColorStop(0, "rgba(255,255,255,0.12)");
+  hl.addColorStop(0.35, "rgba(255,255,255,0.03)");
+  hl.addColorStop(1, "rgba(255,255,255,0.01)");
+  ctx.fillStyle = hl;
+  ctx.fillRect(x, y, w, h);
+  ctx.restore();
+  roundRect(ctx, x + 0.5, y + 0.5, w - 1, h - 1, r);
+  ctx.strokeStyle = "rgba(255,255,255,0.26)";
+  ctx.lineWidth = 1.2;
+  ctx.stroke();
+}
+
+/** Smooth line through the points (midpoint quadratic curves); returns nothing, path stays open. */
+function smoothPath(ctx, pts) {
+  ctx.moveTo(pts[0][0], pts[0][1]);
+  for (let i = 1; i < pts.length - 1; i++) {
+    const mx = (pts[i][0] + pts[i + 1][0]) / 2, my = (pts[i][1] + pts[i + 1][1]) / 2;
+    ctx.quadraticCurveTo(pts[i][0], pts[i][1], mx, my);
+  }
+  const last = pts.at(-1);
+  ctx.lineTo(last[0], last[1]);
+}
+
+function drawChart(ctx, x, y, w, h, { win, bg, candles, entryTime, exitTime, entryPrice, exitPrice, inRange, rangeLow, rangeHigh }) {
+  glassPanel(ctx, x, y, w, h, 28, bg);
+
+  ctx.save();
+  ctx.shadowColor = "rgba(0,0,0,0.7)";
+  ctx.shadowBlur = 6;
   ctx.fillStyle = "#FFFFFF";
-  ctx.font = `700 18px ${FONT}`;
+  ctx.font = `700 17px ${FONT}`;
   ctx.fillText("PRICE (SOL)", x + 24, y + 38);
+  ctx.restore();
   if (inRange != null) {
     pill(ctx, inRange ? "IN RANGE" : "OUT OF RANGE", x + w - 22, y + 16, {
       color: inRange ? GREEN : RED, border: inRange ? GREEN : RED, fill: "rgba(0,0,0,0.25)", size: 15, alignRight: true,
     });
   }
 
-  const cx = x + 24, cw = w - 48, cy = y + 96, ch = h - 96 - 64;
+  const cx = x + 24, cw = w - 48, cy = y + 88, ch = h - 88 - 54;
   const list = (candles || []).filter((c) => [c.o, c.h, c.l, c.c].every((v) => Number.isFinite(v) && v > 0));
   if (list.length < 2) {
     ctx.fillStyle = MUTED;
@@ -170,14 +211,28 @@ function drawChart(ctx, x, y, w, h, { win, candles, entryTime, exitTime, entryPr
 
   // price line (closes), plain
   const lineColor = win === false ? RED : GREEN; // line follows the result: red on a loss, green on a profit
+  const pts = list.map((c) => [px(c.t), py(c.c)]);
+  if (Number.isFinite(exitTime) && Number.isFinite(exitPrice) && exitPrice > 0) pts.push([px(exitTime), py(exitPrice)]);
+  // soft area under the line, then the line itself
   ctx.save();
+  const area = ctx.createLinearGradient(0, cy, 0, cy + ch);
+  area.addColorStop(0, alpha(lineColor, 0.26));
+  area.addColorStop(1, alpha(lineColor, 0));
+  ctx.beginPath();
+  smoothPath(ctx, pts);
+  ctx.lineTo(pts.at(-1)[0], cy + ch);
+  ctx.lineTo(pts[0][0], cy + ch);
+  ctx.closePath();
+  ctx.fillStyle = area;
+  ctx.fill();
+  ctx.shadowColor = "rgba(0,0,0,0.55)";
+  ctx.shadowBlur = 4;
   ctx.strokeStyle = lineColor;
   ctx.lineWidth = 2.5;
   ctx.lineJoin = "round";
   ctx.lineCap = "round";
   ctx.beginPath();
-  list.forEach((c, i) => (i ? ctx.lineTo(px(c.t), py(c.c)) : ctx.moveTo(px(c.t), py(c.c))));
-  if (Number.isFinite(exitTime) && Number.isFinite(exitPrice) && exitPrice > 0) ctx.lineTo(px(exitTime), py(exitPrice));
+  smoothPath(ctx, pts);
   ctx.stroke();
   ctx.restore();
 
@@ -220,13 +275,18 @@ function drawChart(ctx, x, y, w, h, { win, candles, entryTime, exitTime, entryPr
   else if (xx != null) tag(xx, "EXIT");
 
   ctx.fillStyle = LABEL;
-  ctx.font = `700 16px ${FONT}`;
+  ctx.font = `600 15px ${FONT}`;
+  // thin shadow keeps HIGH / LOW readable over a light background behind the glass
+  ctx.save();
+  ctx.shadowColor = "rgba(0,0,0,0.7)";
+  ctx.shadowBlur = 6;
   // HIGH/LOW = position range edges when known (like the reference card), else price extremes.
   const hiV = hasRange ? rangeHigh : Math.max(...list.map((c) => c.c));
   const loV = hasRange ? rangeLow : Math.min(...list.map((c) => c.c));
-  ctx.fillText(`HIGH ${fmtPrice(hiV)}`, cx, y + h - 24);
+  ctx.fillText(`HIGH ${fmtPrice(hiV)}`, cx, y + h - 20);
   const lowText = `LOW ${fmtPrice(loV)}`;
-  ctx.fillText(lowText, cx + cw - ctx.measureText(lowText).width, y + h - 24);
+  ctx.fillText(lowText, cx + cw - ctx.measureText(lowText).width, y + h - 20);
+  ctx.restore();
 }
 
 /**
@@ -319,7 +379,8 @@ export async function renderPnlCard(o) {
 
   // right side
   pill(ctx, o.exitLabel || "MANUAL EXIT", W - 48, 36, { size: 17, alignRight: true, fill: "rgba(0,0,0,0.25)" });
-  drawChart(ctx, 600, 96, 552, 500, { ...o, win });
+  // glass widget, wider than tall, centred between the header and the footer
+  drawChart(ctx, 612, 166, 540, 380, { ...o, win, bg: () => drawCover(ctx, img) });
 
   const ts = o.closedAt || `${new Date().toISOString().replace("T", " ").slice(0, 16)} UTC`;
   // footer: full-width divider, LP POSITION RESULT left, timestamp right

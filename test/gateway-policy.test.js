@@ -78,3 +78,14 @@ test("sendPhoto: attach:// only for a file uploaded in the same request", async 
   assert.equal(authorizeOutbound("sendPhoto", { photo: "attach://abc" }, "1111111111", ctx([])).ok, false);
   assert.equal(authorizeOutbound("sendPhoto", { photo: "someone-elses-file-id" }, "1111111111", ctx(["abc"])).ok, false);
 });
+
+test("presence: green inside 10 minutes, black with last active label after", async () => {
+  const { presence, ACTIVE_MS } = await import("../gateway/policy.js");
+  const now = 1_800_000_000_000;
+  assert.equal(ACTIVE_MS, 600_000);
+  assert.deepEqual(presence(now - 60_000, now), { dot: "🟢", label: "active now" });
+  assert.deepEqual(presence(now - 25 * 60_000, now), { dot: "⚫", label: "last active 25m ago" });
+  assert.deepEqual(presence(now - 3 * 3600_000, now), { dot: "⚫", label: "last active 3h ago" });
+  assert.deepEqual(presence(now - 50 * 3600_000, now), { dot: "⚫", label: "last active 2d ago" });
+  assert.deepEqual(presence(undefined, now), { dot: "⚫", label: "never used" });
+});
