@@ -4769,6 +4769,13 @@ export function createBot(): Bot {
     await ctx.answerCallbackQuery({ text: 'Loading…' });
     await replyActiveBalances(ctx, true);
   });
+  bot.callbackQuery('hpriv', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const on = !getUserPrefs(ctx.from!.id).privateMode;
+    setUserPrefs(ctx.from!.id, { privateMode: on });
+    await ctx.answerCallbackQuery({ text: on ? 'Private on' : 'Private off' });
+    await handleHistory(ctx);
+  });
   bot.callbackQuery('evm:hist', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     await ctx.answerCallbackQuery();
@@ -8099,7 +8106,27 @@ async function handleHistory(ctx: Context): Promise<void> {
       liveByTokenId,
       limit: 20,
     });
-    await ctx.reply(msg);
+    // One 🖼️ card button per row (same order as buildPositionHistory), plus Private / Show.
+    const priv = isPrivateView(ctx);
+    const heads = groupByLadder(listTrackedPositions(s.chainId, 'all')).slice(0, 20).map((g) => g.rungs[0]!);
+    const kb = new InlineKeyboard();
+    heads.forEach((p, i) => {
+      kb.text(`🖼️ ${i + 1}`, `gen:${p.protocol ?? 'v3'}:${dexCode(p.dex)}:${p.tokenId}`);
+      if (i % 5 === 4) kb.row();
+    });
+    if (heads.length % 5) kb.row();
+    kb.text(priv ? 'Show' : 'Private', 'hpriv').text('🔄 Refresh', 'evm:hist').text('⬅️ Menu', 'evm:menu');
+    const text = (priv ? maskMoney(msg) : msg) + (heads.length ? '\n\n🖼️ Tap a number for its PnL card.' : '');
+    const opts = { reply_markup: kb, link_preview_options: { is_disabled: true } };
+    if (ctx.callbackQuery) {
+      try {
+        await ctx.editMessageText(text, opts);
+        return;
+      } catch (e) {
+        if (e instanceof GrammyError && e.description.includes('message is not modified')) return;
+      }
+    }
+    await ctx.reply(text, opts);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);
     await ctx.reply(`History failed: ${msg}`);

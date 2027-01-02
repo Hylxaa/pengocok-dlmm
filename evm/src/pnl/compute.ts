@@ -321,7 +321,7 @@ export async function buildPositionHistory(params: {
   const now = Date.now();
   const lines: string[] = [];
 
-  for (const g of groups) {
+  for (const [gi, g] of groups.entries()) {
     const pos = g.rungs[0];
     const marked = (p: TrackedPosition) => {
       const live = liveByTokenId?.get(p.tokenId) ?? null;
@@ -376,7 +376,7 @@ export async function buildPositionHistory(params: {
     const tag = g.ladderId
       ? `🪜×${g.rungs.length} ${pos.side === 'ask' ? '📈ask' : '📉bid'}${gen}`
       : `#${pos.tokenId}`;
-    lines.push(`${emoji} ${tag} ${name}${mid}${depStr} → ${pnlStr}${pct}`);
+    lines.push(`${gi + 1}. ${emoji} ${tag} ${name}${mid}${depStr} → ${pnlStr}${pct}`);
   }
 
   return lines.join('\n');
