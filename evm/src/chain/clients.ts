@@ -48,6 +48,13 @@ const chainMap: Record<SupportedChainId, Chain> = {
   1: mainnet,
 };
 
+/**
+ * Receipt / allowance polling per chain. viem's default comes from chain.blockTime and falls
+ * back to 4 s when it is missing (Robinhood), which made every approve + swap wait 4 s for a
+ * tx that was mined in ~0.1 s.
+ */
+export const POLL_MS: Record<SupportedChainId, number> = { 4663: 250, 8453: 500, 56: 400, 1: 2_000 };
+
 type AppPublicClient = PublicClient<Transport, Chain>;
 type AppWalletClient = WalletClient<Transport, Chain, Account>;
 
@@ -103,6 +110,7 @@ export function getPublicClient(chainId: SupportedChainId): AppPublicClient {
     c = createPublicClient({
       chain: chainMap[chainId],
       transport: rpcTransport(chainId),
+      pollingInterval: POLL_MS[chainId],
     });
     publicClients.set(chainId, c);
   }
@@ -126,6 +134,7 @@ export function getWalletClient(
       account: accountForWallet(w),
       chain: chainMap[chainId],
       transport: sendTransport(chainId),
+      pollingInterval: POLL_MS[chainId],
     });
     walletClients.set(key, c);
   }

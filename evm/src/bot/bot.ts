@@ -6119,29 +6119,28 @@ async function executeClosePosition(
       snapshotted.add(NATIVE_KEY);
     };
 
-    await snapAddr(CHAINS[chainId].wrapped);
-    await snapNative(); // v4 TAKE can deliver native ETH/BNB for native currency pools
-    if (CHAINS[chainId].usdg) await snapAddr(CHAINS[chainId].usdg!);
-    if (CHAINS[chainId].usdt) await snapAddr(CHAINS[chainId].usdt!);
-    if (CHAINS[chainId].usdc) await snapAddr(CHAINS[chainId].usdc!);
+    // All balance snapshots at once (they are independent reads): was ~1 s one after another.
+    const stables = [CHAINS[chainId].usdg, CHAINS[chainId].usdt, CHAINS[chainId].usdc].filter((x): x is Address => !!x);
+    const livePos = (async () => {
+      if (protocol === 'v4') {
+        const { getV4Position } = await import('../chain/v4.js');
+        return getV4Position(chainId, tokenId);
+      }
+      const { getPosition } = await import('../chain/positions.js');
+      return getPosition(chainId, tokenId, dex);
+    })();
+    const [liveRes] = await Promise.allSettled([
+      livePos,
+      snapAddr(CHAINS[chainId].wrapped),
+      snapNative(), // v4 TAKE can deliver native ETH/BNB for native currency pools
+      ...stables.map((a) => snapAddr(a)),
+    ]);
 
     // Prefer direct position lookup (list can miss / race)
     try {
-      if (protocol === 'v4') {
-        const { getV4Position } = await import('../chain/v4.js');
-        const live = await getV4Position(chainId, tokenId);
-        if (live) {
-          await snapAddr(live.token0);
-          await snapAddr(live.token1);
-        }
-      } else {
-        const { getPosition } = await import('../chain/positions.js');
-        const live = await getPosition(chainId, tokenId, dex);
-        if (live) {
-          await snapAddr(live.token0);
-          await snapAddr(live.token1);
-        }
-      }
+      if (liveRes.status === 'rejected') throw liveRes.reason;
+      const live = liveRes.value;
+      if (live) await Promise.all([snapAddr(live.token0), snapAddr(live.token1)]);
     } catch {
       try {
         const opens = await listPositionsFast(chainId);

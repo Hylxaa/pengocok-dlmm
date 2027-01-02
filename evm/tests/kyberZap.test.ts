@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { capSlippageBps, kyberSlug, MAX_ZAP_SLIPPAGE_BPS } from '../src/chain/kyber.js';
+import { capSlippageBps, isPreSendRevert, kyberSlug, MAX_ZAP_SLIPPAGE_BPS, waitAllowance } from '../src/chain/kyber.js';
+import { POLL_MS } from '../src/chain/clients.js';
 import { zapTargetStable } from '../src/chain/swap.js';
 import { CHAINS } from '../src/config.js';
 
@@ -39,5 +40,31 @@ describe('close zapout: KyberSwap route, 3% cap, pair stable', () => {
     const zap = src.slice(src.indexOf('export async function swapAfterClose'), src.indexOf('export function zapTargetStable'));
     assert.doesNotMatch(zap, /, 800\)/);
     assert.match(zap, /kyberSwap\(chainId, addr, out, use, MAX_ZAP_SLIPPAGE_BPS\)/);
+  });
+
+  it('waits for the approval to be visible before swapping', async () => {
+    let n = 0;
+    const seen = await waitAllowance(async () => (++n >= 3 ? 10n : 0n), 10n, 5, 1);
+    assert.equal(seen, true);
+    assert.equal(n, 3);
+    assert.equal(await waitAllowance(async () => 0n, 10n, 3, 1), false);
+  });
+
+  it('only a pre-send revert (lagging RPC) gets the one retry', () => {
+    assert.equal(isPreSendRevert(new Error('Execution reverted with reason: Call failed.')), true);
+    assert.equal(isPreSendRevert(new Error('KyberSwap swap reverted: https://x/tx/0x1')), false);
+    assert.equal(isPreSendRevert(new Error('KyberSwap 400: no route')), false);
+  });
+
+  it('receipts are polled fast, not the 4 s viem default', () => {
+    assert.ok(POLL_MS[4663] <= 250);
+    assert.ok(POLL_MS[8453] <= 500 && POLL_MS[56] <= 500);
+  });
+
+  it('route request and approval run in parallel', async () => {
+    const fs = await import('node:fs');
+    const src = fs.readFileSync(new URL('../src/chain/kyber.ts', import.meta.url), 'utf8');
+    assert.match(src, /Promise\.allSettled\(\[\s*kyberRoute\(/);
+    assert.match(src, /approve\(KYBER_ROUTER\)/);
   });
 });

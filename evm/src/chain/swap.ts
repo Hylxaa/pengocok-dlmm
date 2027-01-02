@@ -1628,8 +1628,9 @@ export async function swapAfterClose(
         ok(`KYBER ${formatUnits(use, meta.decimals)} ${d.symbol} → ${outSym}: ${r.txLink}`, `${d.symbol} → ${outSym}`, r.txLink);
       } catch (ke) {
         const km = ke instanceof Error ? ke.message : String(ke);
-        // A reverted Kyber tx already spent gas and kept the tokens: only route errors fall back.
-        if (/reverted/i.test(km)) throw ke;
+        // A Kyber tx mined as failed already spent gas: never retried. Pre-send reverts are
+        // retried once inside kyberSwap; if that also fails, do not switch to another route.
+        if (/reverted|call failed/i.test(km)) throw ke;
         console.warn('[autoSwap close] kyber no route, fallback:', d.symbol, km.slice(0, 200));
         if (mode === 'eth' && !isStable && isCoreToken(chainId, addr, t.symbol)) throw ke;
         await fallback(addr, use, d.symbol, meta.decimals);
