@@ -324,41 +324,26 @@ export async function marketQuotePerMeme(
 }
 
 /**
- * Initialize a new Uniswap v4 pool (no hooks) at ~1% below DexScreener market,
- * then mint single-sided LP with deposit token (usually stable).
+ * Initialize the v4 pool (no hooks) at the chosen first price, unless it already exists.
+ * `created` = this call sent initializePool; false = pool was already live (its price stays).
  */
-export async function createV4PoolAndMintSingleSided(params: {
+export async function ensureCreateV4Pool(params: {
   chainId: SupportedChainId;
   memeToken: Address;
-  /** Defaults to primary stable or WETH/WBNB */
   quoteToken?: Address;
-  depositToken: Address;
-  balancePercent: number;
-  sizeMode?: SizeMode;
-  fixedAmountHuman?: number;
-  widthPercent: number;
-  edgeBufferPercent?: number;
-  /** bps below market for init (default 100 = 1%) */
-  belowMarketBps?: number;
-  /** v4 fee in hundredths of a bip (e.g. 10000 = 1%). Default 1%. */
   fee?: number;
-  /** Optional override; default from suggestTickSpacingForFee(fee) */
   tickSpacing?: number;
-}): Promise<V4MintResult & { created: true; initSqrtPriceX96: bigint; marketQuotePerMeme: number }> {
+  initQuotePerMeme?: number;
+  belowMarketBps?: number;
+}): Promise<{ poolKey: V4PoolKey; poolId: Hex; sqrtPriceX96: bigint; market: number; initPrice: number; created: boolean }> {
   const {
     chainId,
     memeToken,
-    depositToken,
-    balancePercent,
-    sizeMode,
-    fixedAmountHuman,
-    widthPercent,
-    edgeBufferPercent,
-    belowMarketBps = CREATE_V4_BELOW_MARKET_BPS,
     fee = CREATE_V4_FEE,
     tickSpacing,
+    initQuotePerMeme,
+    belowMarketBps = CREATE_V4_BELOW_MARKET_BPS,
   } = params;
-
   const poolKey = buildCreateV4PoolKey(
     chainId,
     memeToken,
@@ -376,9 +361,12 @@ export async function createV4PoolAndMintSingleSided(params: {
     getTokenMeta(chainId, poolKey.currency1),
   ]);
 
-  const market = await marketQuotePerMeme(chainId, memeToken, quoteToken);
-  const initPrice = market * (1 - belowMarketBps / 10_000);
-  if (!(initPrice > 0)) throw new Error('Init price invalid after below-market adjust');
+  const market = await marketQuotePerMeme(chainId, memeToken, quoteToken).catch((e) => {
+    if (initQuotePerMeme != null) return 0;
+    throw e;
+  });
+  const initPrice = initQuotePerMeme ?? market * (1 - belowMarketBps / 10_000);
+  if (!(initPrice > 0)) throw new Error('Init price invalid');
 
   const sqrtPriceX96 = sqrtPriceX96FromMemeQuotePrice({
     poolKey,
@@ -391,7 +379,6 @@ export async function createV4PoolAndMintSingleSided(params: {
   const poolId = computePoolId(poolKey);
   const posm = CHAINS[chainId].v4PositionManager;
   const client = getPublicClient(chainId);
-  const wallet = getWalletClient(chainId);
   const account = getHotWalletAddress();
 
   // Skip init if pool already exists
@@ -441,6 +428,7 @@ export async function createV4PoolAndMintSingleSided(params: {
     }
 
     if (!already) {
+      const wallet = getWalletClient(chainId);
       const hash = await wallet.writeContract({
         address: posm,
         abi: v4PositionManagerAbi,
@@ -466,6 +454,58 @@ export async function createV4PoolAndMintSingleSided(params: {
       console.log(`[v4 create] initialized tx=${hash}`);
     }
   }
+
+  return { poolKey, poolId, sqrtPriceX96, market, initPrice, created: !already };
+}
+
+/**
+ * Initialize a new Uniswap v4 pool (no hooks) at ~1% below DexScreener market,
+ * then mint single-sided LP with deposit token (usually stable).
+ */
+export async function createV4PoolAndMintSingleSided(params: {
+  chainId: SupportedChainId;
+  memeToken: Address;
+  /** Defaults to primary stable or WETH/WBNB */
+  quoteToken?: Address;
+  depositToken: Address;
+  balancePercent: number;
+  sizeMode?: SizeMode;
+  fixedAmountHuman?: number;
+  widthPercent: number;
+  edgeBufferPercent?: number;
+  /** bps below market for init (default 100 = 1%) */
+  belowMarketBps?: number;
+  /** v4 fee in hundredths of a bip (e.g. 10000 = 1%). Default 1%. */
+  fee?: number;
+  /** Optional override; default from suggestTickSpacingForFee(fee) */
+  tickSpacing?: number;
+  /** First price (quote per 1 meme); default = market minus belowMarketBps */
+  initQuotePerMeme?: number;
+}): Promise<V4MintResult & { created: true; initSqrtPriceX96: bigint; marketQuotePerMeme: number }> {
+  const {
+    chainId,
+    memeToken,
+    depositToken,
+    balancePercent,
+    sizeMode,
+    fixedAmountHuman,
+    widthPercent,
+    edgeBufferPercent,
+    belowMarketBps = CREATE_V4_BELOW_MARKET_BPS,
+    fee = CREATE_V4_FEE,
+    tickSpacing,
+  } = params;
+
+  const pool = await ensureCreateV4Pool({
+    chainId,
+    memeToken,
+    quoteToken: params.quoteToken,
+    fee,
+    tickSpacing,
+    initQuotePerMeme: params.initQuotePerMeme,
+    belowMarketBps,
+  });
+  const { poolKey, poolId, sqrtPriceX96, market } = pool;
 
   const mint = await mintV4SingleSided({
     chainId,

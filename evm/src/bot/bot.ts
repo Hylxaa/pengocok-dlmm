@@ -31,6 +31,7 @@ import { requireAuth } from './auth.js';
 import { closeCaption, liveCaption, escHtml, txA, txLineHtml, txStepsHtml } from './txLinks.js';
 import {
   getSession,
+  clearCreateV4,
   resetFlow,
   clearBridgeSession,
   clearSwapSession,
@@ -884,8 +885,10 @@ export function createBot(): Bot {
     );
   });
 
-  // ── Create Uniswap v4 pool (when no/insufficient pools) ─────────────
-  /** Fee presets as pips (10000 = 1%) — mirrors CREATE_V4_FEE_PRESETS */
+  // ── 🆕 Create Uniswap v4 pool (panel) ─────────────────────────────────
+  // One panel like the reference bot: amount row, custom, range row, side row, create/refresh,
+  // edit row (range, init price, fee, pair), cancel. Range presets, side and amounts follow
+  // the normal Pulse deploy panel (quote -X%, token +X%, double ±X%).
   const CREATE_FEE_BTNS = [
     { fee: 10_000, label: '1%' },
     { fee: 20_000, label: '2%' },
@@ -894,237 +897,560 @@ export function createBot(): Bot {
     { fee: 100_000, label: '10%' },
   ] as const;
 
-  function createV4FeeKeyboard(selectedFee?: number): InlineKeyboard {
+  function createV4FeeKeyboard(selectedFee?: number, first = false): InlineKeyboard {
     const kb = new InlineKeyboard();
-    for (const p of CREATE_FEE_BTNS) {
-      const mark = selectedFee === p.fee ? '✓ ' : '';
-      kb.text(`${mark}${p.label}`, `createv4:fee:${p.fee}`);
-    }
-    kb.row().text('✏️ Custom fee %…', 'createv4:fee:custom').row().text('❌ Cancel', 'createv4:cancel');
+    for (const p of CREATE_FEE_BTNS) kb.text(`${selectedFee === p.fee ? '✓ ' : ''}${p.label}`, `createv4:fee:${p.fee}`);
+    kb.row().text('✏️ Custom fee %', 'createv4:fee:custom').row();
+    if (first) kb.text('❌ Cancel', 'createv4:cancel');
+    else kb.text('⬅️ Back', 'cv4:back');
     return kb;
   }
 
-  async function showCreateV4Preview(ctx: Context, s: UserSession): Promise<void> {
-    const meme = s.createV4Meme ?? s.tokenCa;
-    if (!meme) throw new Error('Session expired — paste CA again');
-
-    const prefs = getUserPrefs(ctx.from!.id);
-    const quote = s.createV4Quote ?? primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
-    let deposit = quote;
-    if (prefs.depositMode === 'wrapped') deposit = CHAINS[s.chainId].wrapped;
-    else if (prefs.depositMode === 'stable' || prefs.depositMode === 'auto') {
-      deposit = primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
-    }
-
-    const { describeCreateV4Preview, CREATE_V4_FEE, suggestTickSpacingForFee } =
-      await import('../chain/v4.js');
-    const fee = s.createV4Fee ?? CREATE_V4_FEE;
-    const spacing = s.createV4TickSpacing ?? suggestTickSpacingForFee(fee);
-
-    const preview = await describeCreateV4Preview({
-      chainId: s.chainId,
-      memeToken: meme,
-      depositToken: deposit,
-      balancePercent: s.balancePercent,
-      sizeMode: s.sizeMode,
-      fixedAmountHuman: s.fixedAmountHuman,
-      widthPercent: s.widthPercent,
-      fee,
-      tickSpacing: spacing,
-    });
-    s.createV4Meme = meme;
-    s.createV4Quote = quote;
-    s.createV4Fee = fee;
-    s.createV4TickSpacing = spacing;
-    s.depositToken = deposit;
-    s.depositSymbol = (await getTokenMeta(s.chainId, deposit)).symbol;
-    const previewText = preview.text;
-    s.createV4PreviewText = previewText;
-    s.step = 'confirm_create_v4';
-    const kb = new InlineKeyboard()
-      .text('✅ Create pool + mint', 'createv4:go')
-      .text('💱 Change fee', 'createv4:preview')
-      .row()
-      .text('❌ Cancel', 'createv4:cancel');
+  /** Step 1 of create: pick the LP fee, then the panel opens. */
+  async function showCreateV4FeeStep(ctx: Context, s: UserSession, first: boolean): Promise<void> {
+    const meme = (s.createV4Meme ?? s.tokenCa)!;
+    const [m, q] = await Promise.all([
+      getTokenMeta(s.chainId, meme).catch(() => ({ symbol: 'token' })),
+      getTokenMeta(s.chainId, cv4Quote(s)).catch(() => ({ symbol: 'quote' })),
+    ]);
+    s.step = 'pick_create_v4_fee';
+    const text = `🆕 Create Uniswap v4 pool\nPair: ${m.symbol}/${q.symbol}\n\nPick the LP fee first · tick spacing follows the fee.`;
+    const kb = createV4FeeKeyboard(s.createV4Fee, first);
     try {
-      await ctx.editMessageText(previewText, { reply_markup: kb });
-    } catch {
-      await ctx.reply(previewText, { reply_markup: kb });
+      await ctx.editMessageText(text, { reply_markup: kb });
+      s.cv4PanelId = ctx.callbackQuery?.message?.message_id;
+    } catch (e) {
+      if (e instanceof GrammyError && e.description.includes('message is not modified')) return;
+      const sent = await ctx.reply(text, { reply_markup: kb });
+      s.cv4PanelId = sent.message_id;
     }
   }
 
-  bot.callbackQuery('createv4:preview', async (ctx) => {
-    if (!(await requireAuth(ctx))) return;
-    const s = getSession(ctx.from!.id);
-    const meme = s.createV4Meme ?? s.tokenCa;
-    if (!meme) {
-      await ctx.answerCallbackQuery({ text: 'Session expired — paste CA again' });
-      return;
-    }
-    s.createV4Meme = meme;
-    s.createV4Quote = s.createV4Quote ?? primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
-    s.step = 'pick_create_v4_fee';
-    await ctx.answerCallbackQuery();
-    const text =
-      `🆕 Create Uniswap **v4** pool\n\n` +
-      `Pick **LP fee** (v4 custom fees — any %):\n` +
-      `Spacing is auto-chosen for the fee.`;
-    const kb = createV4FeeKeyboard(s.createV4Fee);
-    try {
-      await ctx.editMessageText(text, { reply_markup: kb, parse_mode: 'Markdown' });
-    } catch {
-      await ctx.reply(text, { reply_markup: kb, parse_mode: 'Markdown' });
-    }
-  });
+  const cv4Quote = (s: UserSession): Address => s.createV4Quote ?? primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
+  const cv4IsNativeQuote = (s: UserSession) => {
+    const q = cv4Quote(s);
+    return q.toLowerCase() === NATIVE_TOKEN.toLowerCase() || isWrappedNative(s.chainId, q);
+  };
+  const cv4Presets = (uid: number, s: UserSession) => {
+    const p = getUserPrefs(uid);
+    return cv4IsNativeQuote(s) ? p.amountPresetsNative : p.amountPresetsStable;
+  };
 
-  bot.callbackQuery(/^createv4:fee:(\d+)$/, async (ctx) => {
-    if (!(await requireAuth(ctx))) return;
+  /** First open (or pair change): defaults from the normal deploy settings. */
+  function initCreateV4State(uid: number, s: UserSession): void {
+    const p = getUserPrefs(uid);
+    s.cv4Side = s.cv4Side ?? 'quote';
+    const rp = p.rangePresets;
+    if (s.cv4Range == null) s.cv4Range = s.rangePick != null && rp.includes(s.rangePick) ? s.rangePick : (rp[0] ?? 50);
+    if (s.cv4SizeMode == null) s.cv4SizeMode = s.cv4Side === 'quote' ? 'fixed' : 'percent';
+    if (s.cv4Fixed == null || s.cv4Side === 'quote') {
+      const native = cv4IsNativeQuote(s);
+      const saved = native ? p.fixedAmountNative : p.fixedAmountStable;
+      const presets = cv4Presets(uid, s);
+      if (s.cv4Side === 'quote' && (s.cv4Fixed == null || !Number.isFinite(s.cv4Fixed))) s.cv4Fixed = saved ?? presets[0] ?? (native ? 0.1 : 100);
+    }
+    s.cv4Pct = s.cv4Pct ?? 100;
+  }
+
+
+  async function planFor(s: UserSession) {
+    const meme = s.createV4Meme ?? s.tokenCa;
+    if (!meme) throw new Error('Session expired — paste CA again');
+    const { planCreateV4 } = await import('../chain/createV4.js');
+    const { CREATE_V4_FEE, suggestTickSpacingForFee } = await import('../chain/v4.js');
+    const fee = s.createV4Fee ?? CREATE_V4_FEE;
+    s.createV4Fee = fee;
+    s.createV4TickSpacing = s.createV4TickSpacing ?? suggestTickSpacingForFee(fee);
+    s.createV4Meme = meme;
+    s.createV4Quote = cv4Quote(s);
+    const side = s.cv4Side ?? 'quote';
+    const tokenFixed = side !== 'quote' && s.cv4SizeMode === 'fixed';
+    return planCreateV4({
+      chainId: s.chainId,
+      memeToken: meme,
+      quoteToken: s.createV4Quote,
+      fee,
+      tickSpacing: s.createV4TickSpacing,
+      side,
+      rangePick: s.cv4Range ?? 50,
+      initPrice: s.cv4Init,
+      sizeMode: side === 'quote' || tokenFixed ? 'fixed' : 'percent',
+      fixedAmountHuman: s.cv4Fixed ?? 0,
+      balancePercent: s.cv4Pct ?? 100,
+    });
+  }
+
+  async function showCreateV4Panel(ctx: Context, s: UserSession, viaPanel = false): Promise<void> {
+    const uid = ctx.from!.id;
+    initCreateV4State(uid, s);
+    s.step = 'confirm_create_v4';
+    const plan = await planFor(s);
+    const { createPanelRows, createPanelText, depositLineText, initOffsetLabel } = await import('./createPool.js');
+    const { formatSubscriptPrice, formatMcapCompact } = await import('../chain/prices.js');
+    const { fmt } = await import('../chain/createV4.js');
+    const { formatV4FeePercent } = await import('../chain/v4.js');
+    const hasToken = plan.memeBal > 0n;
+    // Token side picked earlier but the token is gone: back to the quote side.
+    if (!hasToken && s.cv4Side !== 'quote') {
+      s.cv4Side = 'quote';
+      s.cv4SizeMode = 'fixed';
+      return showCreateV4Panel(ctx, s, viaPanel);
+    }
+    const side = s.cv4Side ?? 'quote';
+    const memeH = Number(plan.memeRaw) / 10 ** plan.memeDecimals;
+    const quoteH = Number(plan.quoteRaw) / 10 ** plan.quoteDecimals;
+    const notes: string[] = [];
+    if (plan.blocker) notes.push(plan.blocker);
+    if (plan.shortQuote) {
+      notes.push(
+        getUserPrefs(uid).autoSwapEthToStable
+          ? `Short ${plan.quoteSym} · auto-swap from ${CHAINS[s.chainId].nativeSymbol} on create`
+          : `Short ${plan.quoteSym} · top up or turn on Mint→stable in Settings`,
+      );
+    }
+    const text = createPanelText(
+      {
+        memeSym: plan.memeSym,
+        quoteSym: plan.quoteSym,
+        feeLabel: formatV4FeePercent(plan.poolKey.fee),
+        spacing: plan.poolKey.tickSpacing,
+        exists: plan.exists,
+        market: plan.market,
+        initPrice: plan.initPrice,
+        initLabel: plan.initPrice != null ? initOffsetLabel(plan.initPrice, plan.market) : '',
+        mcap: plan.mcap,
+        side,
+        rangePick: s.cv4Range ?? 50,
+        lowPrice: plan.lowPrice,
+        highPrice: plan.highPrice,
+        depositLine: depositLineText({
+          side,
+          memeSym: plan.memeSym,
+          quoteSym: plan.quoteSym,
+          meme: fmt(plan.memeRaw, plan.memeDecimals),
+          quote: fmt(plan.quoteRaw, plan.quoteDecimals),
+          memeUsd: memeH * plan.memeUsdAtInit,
+          quoteUsd: quoteH * plan.quoteUsd,
+          pct: side !== 'quote' && s.cv4SizeMode !== 'fixed' ? (s.cv4Pct ?? 100) : null,
+          usd: formatUsd,
+        }),
+        hasToken,
+        notes,
+        time: new Date().toLocaleTimeString('en-GB', { timeZone: 'Asia/Jakarta' }),
+      },
+      (n) => formatSubscriptPrice(n),
+      (n) => formatMcapCompact(n),
+    );
+    const rows = createPanelRows({
+      side,
+      quoteSym: plan.quoteSym,
+      tokenSym: plan.memeSym,
+      hasToken,
+      amountPresets: cv4Presets(uid, s),
+      sizeMode: side === 'quote' ? 'fixed' : (s.cv4SizeMode ?? 'percent'),
+      fixedAmount: s.cv4Fixed ?? 0,
+      balancePercent: s.cv4Pct ?? 100,
+      rangePresets: getUserPrefs(uid).rangePresets,
+      rangePick: s.cv4Range ?? 50,
+    });
+    const kb = new InlineKeyboard();
+    rows.forEach((r, i) => {
+      for (const b of r) kb.text(b.text, b.cb);
+      if (i < rows.length - 1) kb.row();
+    });
+    s.createV4PreviewText = text;
+    const opts = { reply_markup: kb, link_preview_options: { is_disabled: true } };
+    if (ctx.callbackQuery && !viaPanel) {
+      try {
+        await ctx.editMessageText(text, opts);
+        s.cv4PanelId = ctx.callbackQuery.message?.message_id;
+        return;
+      } catch (e) {
+        if (e instanceof GrammyError && e.description.includes('message is not modified')) return;
+      }
+    } else if (s.cv4PanelId && ctx.chat) {
+      try {
+        await ctx.api.editMessageText(ctx.chat.id, s.cv4PanelId, text, opts);
+        return;
+      } catch (e) {
+        if (e instanceof GrammyError && e.description.includes('message is not modified')) return;
+      }
+    }
+    const sent = await ctx.reply(text, opts);
+    s.cv4PanelId = sent.message_id;
+  }
+
+  const cv4Guard = async (ctx: Context): Promise<UserSession | null> => {
+    if (!(await requireAuth(ctx))) return null;
     const s = getSession(ctx.from!.id);
-    const fee = Number(ctx.match![1]);
-    if (!Number.isFinite(fee) || fee < 1 || fee > 500_000) {
-      await ctx.answerCallbackQuery({ text: 'Invalid fee' });
+    if (!(s.createV4Meme ?? s.tokenCa)) {
+      await ctx.answerCallbackQuery({ text: 'Session expired — paste CA again' });
+      return null;
+    }
+    return s;
+  };
+  const cv4Render = async (ctx: Context, s: UserSession, toast?: string) => {
+    await ctx.answerCallbackQuery(toast ? { text: toast } : undefined).catch(() => undefined);
+    try {
+      await showCreateV4Panel(ctx, s);
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await ctx.reply(`⚠️ ${msg.slice(0, 300)}`, { reply_markup: new InlineKeyboard().text('🔄 Refresh', 'cv4:refresh').text('❌ Cancel', 'createv4:cancel') });
+    }
+  };
+  /** Prompt for a typed value; the reply is deleted and the panel updated in place. */
+  const cv4Ask = async (ctx: Context, s: UserSession, step: 'await_cv4_amount' | 'await_cv4_range' | 'await_cv4_init' | 'await_create_v4_fee', text: string, extra?: InlineKeyboard) => {
+    await ctx.answerCallbackQuery().catch(() => undefined);
+    if (s.cv4PromptId && ctx.chat) await ctx.api.deleteMessage(ctx.chat.id, s.cv4PromptId).catch(() => undefined);
+    s.step = step;
+    const kb = extra ?? new InlineKeyboard();
+    kb.text('⬅️ Back', 'cv4:back');
+    const m = await ctx.reply(text, { reply_markup: kb });
+    s.cv4PromptId = m.message_id;
+  };
+
+  bot.callbackQuery('createv4:preview', async (ctx) => {
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    s.createV4Meme = s.createV4Meme ?? s.tokenCa;
+    s.createV4Quote = cv4Quote(s);
+    if (s.createV4Fee == null) {
+      await ctx.answerCallbackQuery();
+      await showCreateV4FeeStep(ctx, s, true);
       return;
     }
+    await cv4Render(ctx, s, 'Building pool…');
+  });
+  bot.callbackQuery(/^cv4:(refresh|back)$/, async (ctx) => {
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    if (s.cv4PromptId && ctx.chat) await ctx.api.deleteMessage(ctx.chat.id, s.cv4PromptId).catch(() => undefined);
+    s.cv4PromptId = undefined;
+    // Back from a prompt message: drop the prompt, update the panel itself.
+    const fromPrompt = ctx.match![1] === 'back' && s.cv4PanelId && ctx.callbackQuery?.message?.message_id !== s.cv4PanelId;
+    if (fromPrompt && s.createV4Fee == null) {
+      await ctx.answerCallbackQuery();
+      await ctx.deleteMessage().catch(() => undefined);
+      s.step = 'pick_create_v4_fee';
+      return;
+    }
+    if (fromPrompt) {
+      await ctx.answerCallbackQuery();
+      await ctx.deleteMessage().catch(() => undefined);
+      await showCreateV4Panel(ctx, s, true).catch(() => undefined);
+      s.step = 'confirm_create_v4';
+      return;
+    }
+    await cv4Render(ctx, s, ctx.match![1] === 'refresh' ? 'Refreshed' : undefined);
+  });
+  bot.callbackQuery(/^cv4:amt:(\d+(?:\.\d+)?)$/, async (ctx) => {
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    const a = Number(ctx.match![1]);
+    if (!(a > 0)) return void (await ctx.answerCallbackQuery({ text: 'Invalid' }));
+    s.cv4SizeMode = 'fixed';
+    s.cv4Fixed = a;
+    if ((s.cv4Side ?? 'quote') === 'quote') setUserPrefs(ctx.from!.id, cv4IsNativeQuote(s) ? { fixedAmountNative: a } : { fixedAmountStable: a });
+    await cv4Render(ctx, s, `${a} ✓`);
+  });
+  bot.callbackQuery(/^cv4:pct:(\d+)$/, async (ctx) => {
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    const p = Number(ctx.match![1]);
+    if (!(p > 0 && p <= 100)) return void (await ctx.answerCallbackQuery({ text: 'Invalid' }));
+    s.cv4SizeMode = 'percent';
+    s.cv4Pct = p;
+    await cv4Render(ctx, s, `${p}% ✓`);
+  });
+  bot.callbackQuery('cv4:amt:custom', async (ctx) => {
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    const side = s.cv4Side ?? 'quote';
+    const plan = await planFor(s).catch(() => null);
+    const sym = side === 'quote' ? (plan?.quoteSym ?? 'quote') : (plan?.memeSym ?? 'token');
+    await cv4Ask(ctx, s, 'await_cv4_amount', `✏️ Send the amount in ${sym} (e.g. ${side === 'quote' ? (cv4IsNativeQuote(s) ? '0.15' : '250') : '1500000'})`);
+  });
+  bot.callbackQuery(/^cv4:rng:(\d+(?:\.\d+)?)$/, async (ctx) => {
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    const r = Number(ctx.match![1]);
+    if (!(r > 0 && r <= 100)) return void (await ctx.answerCallbackQuery({ text: 'Invalid' }));
+    s.cv4Range = r;
+    if (r < 100) s.rangePick = r;
+    const { createRangeLabel } = await import('./createPool.js');
+    await cv4Render(ctx, s, `${createRangeLabel(s.cv4Side ?? 'quote', r)} ✓`);
+  });
+  // Max -100% = quote side to the price floor, ∞ = token side to the ceiling. The other end
+  // switches to the side that can use it when the wallet holds the token (same rule as deploy).
+  bot.callbackQuery(/^cv4:rng:(max|inf)$/, async (ctx) => {
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    const want = ctx.match![1] === 'inf' ? 'token' : 'quote';
+    const side = s.cv4Side ?? 'quote';
+    if (side !== want) {
+      if (want === 'token') {
+        const bal = await getTokenBalance(s.chainId, (s.createV4Meme ?? s.tokenCa)!).catch(() => 0n);
+        if (bal <= 0n) {
+          return void (await ctx.answerCallbackQuery({
+            text: '∞ = token side above the price · the wallet holds none of this token. Quote side uses Max -100%',
+            show_alert: true,
+          }));
+        }
+        s.cv4SizeMode = 'percent';
+        s.cv4Pct = s.cv4Pct ?? 100;
+      } else {
+        s.cv4SizeMode = 'fixed';
+        s.cv4Fixed = undefined;
+      }
+      s.cv4Side = want;
+      s.cv4Init = undefined;
+    }
+    s.cv4Range = 100;
+    await cv4Render(ctx, s, want === 'token' ? '∞ ✓' : 'Max -100% ✓');
+  });
+  bot.callbackQuery('cv4:rng:custom', async (ctx) => {
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    const side = s.cv4Side ?? 'quote';
+    const ex = side === 'quote' ? '-42 → 42% below the price' : side === 'token' ? '+150 → up to 150% above' : '±40 → 40% each way';
+    await cv4Ask(ctx, s, 'await_cv4_range', `✏️ Send the range in % (1–100, 100 = ${side === 'quote' ? 'Max -100%' : side === 'token' ? '∞' : 'Full range'})\ne.g. ${ex}`);
+  });
+  bot.callbackQuery(/^cv4:side:(quote|token|double)$/, async (ctx) => {
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    const side = ctx.match![1] as 'quote' | 'token' | 'double';
+    if (side !== 'quote') {
+      const meme = (s.createV4Meme ?? s.tokenCa)!;
+      const bal = await getTokenBalance(s.chainId, meme).catch(() => 0n);
+      if (bal <= 0n) return void (await ctx.answerCallbackQuery({ text: 'Wallet holds none of this token', show_alert: true }));
+    }
+    s.cv4Side = side;
+    s.cv4Init = undefined; // side changes the default first price (-1% / +1% / market)
+    if (side === 'quote') {
+      s.cv4SizeMode = 'fixed';
+      s.cv4Fixed = undefined;
+    } else {
+      s.cv4SizeMode = 'percent';
+      s.cv4Pct = 100;
+    }
+    await cv4Render(ctx, s, side === 'double' ? 'Double ✓' : 'Side ✓');
+  });
+  bot.callbackQuery('cv4:init', async (ctx) => {
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    const plan = await planFor(s).catch(() => null);
+    if (plan?.exists) return void (await ctx.answerCallbackQuery({ text: 'Pool already live · it mints at the live price', show_alert: true }));
+    const unit = plan ? `${plan.quoteSym} per 1 ${plan.memeSym}` : 'quote per token';
+    await cv4Ask(
+      ctx,
+      s,
+      'await_cv4_init',
+      `✏️ Send the first price (${unit})\ne.g. 0.000147 · or vs market: -2% / +3% / 0%`,
+      new InlineKeyboard().text('↺ Default', 'cv4:init:auto'),
+    );
+  });
+  bot.callbackQuery('cv4:init:auto', async (ctx) => {
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    s.cv4Init = undefined;
+    if (s.cv4PromptId && ctx.chat) await ctx.api.deleteMessage(ctx.chat.id, s.cv4PromptId).catch(() => undefined);
+    s.cv4PromptId = undefined;
+    await ctx.answerCallbackQuery({ text: 'Default init price ✓' });
+    await showCreateV4Panel(ctx, s, true).catch(() => undefined);
+  });
+  bot.callbackQuery('cv4:pair', async (ctx) => {
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    await ctx.answerCallbackQuery();
+    const c = CHAINS[s.chainId];
+    const cur = cv4Quote(s).toLowerCase();
+    const opts: { address: Address; symbol: string }[] = [
+      { address: NATIVE_TOKEN as Address, symbol: c.nativeSymbol },
+      ...depositAssets(s.chainId),
+    ];
+    const kb = new InlineKeyboard();
+    for (const o of opts) kb.text(mark(o.address.toLowerCase() === cur, o.symbol), `cv4:pq:${o.address}`).row();
+    kb.text('⬅️ Back', 'cv4:refresh');
+    await ctx.editMessageText(`🔁 Pair with\nPick the quote token for the new pool:`, { reply_markup: kb });
+  });
+  bot.callbackQuery(/^cv4:pq:(0x[a-fA-F0-9]{40})$/, async (ctx) => {
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    const q = ctx.match![1] as Address;
+    const c = CHAINS[s.chainId];
+    const ok = [NATIVE_TOKEN, c.wrapped, c.usdg, c.usdt, c.usdc].some((x) => !!x && x.toLowerCase() === q.toLowerCase());
+    if (!ok) return void (await ctx.answerCallbackQuery({ text: 'Invalid' }));
+    s.createV4Quote = q;
+    s.cv4Init = undefined;
+    s.cv4Fixed = undefined;
+    await cv4Render(ctx, s, 'Pair ✓');
+  });
+  bot.callbackQuery('createv4:feepick', async (ctx) => {
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    await ctx.answerCallbackQuery();
+    await showCreateV4FeeStep(ctx, s, false);
+  });
+  bot.callbackQuery(/^createv4:fee:(\d+)$/, async (ctx) => {
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    const fee = Number(ctx.match![1]);
+    if (!Number.isFinite(fee) || fee < 1 || fee > 500_000) return void (await ctx.answerCallbackQuery({ text: 'Invalid fee' }));
     const { suggestTickSpacingForFee } = await import('../chain/v4.js');
     s.createV4Fee = fee;
     s.createV4TickSpacing = suggestTickSpacingForFee(fee);
-    await ctx.answerCallbackQuery({ text: `Fee set` });
-    await showCreateV4Preview(ctx, s);
+    await cv4Render(ctx, s, 'Fee ✓');
   });
-
   bot.callbackQuery('createv4:fee:custom', async (ctx) => {
-    if (!(await requireAuth(ctx))) return;
-    const s = getSession(ctx.from!.id);
-    s.step = 'await_create_v4_fee';
-    await ctx.answerCallbackQuery();
-    await ctx.reply(
-      'Send **custom fee %** for the v4 pool (e.g. `1`, `3.66`, `0.3`, `10`).\n' +
-        'Max 50%. Tick spacing is chosen automatically.',
-      { parse_mode: 'Markdown', reply_markup: new InlineKeyboard().text('⬅️ Kembali', 'createv4:preview') },
-    );
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    await cv4Ask(ctx, s, 'await_create_v4_fee', '✏️ Send the fee % (e.g. 1, 3.66, 10 · max 50)');
   });
 
   bot.callbackQuery('createv4:cancel', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     const s = getSession(ctx.from!.id);
-    s.createV4Meme = undefined;
-    s.createV4Quote = undefined;
-    s.createV4PreviewText = undefined;
-    s.createV4Fee = undefined;
-    s.createV4TickSpacing = undefined;
+    if (s.cv4PromptId && ctx.chat) await ctx.api.deleteMessage(ctx.chat.id, s.cv4PromptId).catch(() => undefined);
+    clearCreateV4(s);
     s.step = 'idle';
     await ctx.answerCallbackQuery({ text: 'Cancelled' });
     try {
-      await ctx.editMessageText('Create v4 cancelled.');
+      await ctx.editMessageText('Create v4 cancelled.', { reply_markup: new InlineKeyboard().text('⬅️ Menu', 'evm:menu') });
     } catch {
       await ctx.reply('Create v4 cancelled.');
     }
   });
 
   bot.callbackQuery('createv4:go', async (ctx) => {
-    if (!(await requireAuth(ctx))) return;
-    const s = getSession(ctx.from!.id);
-    const meme = s.createV4Meme ?? s.tokenCa;
-    const deposit = s.depositToken;
-    if (!meme || !deposit) {
-      await ctx.answerCallbackQuery({ text: 'Session expired — paste CA again' });
-      return;
-    }
-    await ctx.answerCallbackQuery({ text: 'Creating v4 pool…' });
+    const s = await cv4Guard(ctx);
+    if (!s) return;
+    const uid = ctx.from!.id;
+    let plan;
     try {
-      await ctx.editMessageText('⏳ Initializing Uniswap v4 pool + minting…');
-    } catch {
-      await ctx.reply('⏳ Initializing Uniswap v4 pool + minting…');
+      plan = await planFor(s);
+    } catch (e) {
+      return void (await ctx.answerCallbackQuery({ text: (e instanceof Error ? e.message : String(e)).slice(0, 180), show_alert: true }));
     }
+    if (plan.blocker) return void (await ctx.answerCallbackQuery({ text: plan.blocker.slice(0, 180), show_alert: true }));
+    const side = s.cv4Side ?? 'quote';
+    const meme = (s.createV4Meme ?? s.tokenCa)!;
+    const quote = cv4Quote(s);
+    const chainId = s.chainId;
+    const prefs = getUserPrefs(uid);
+    await ctx.answerCallbackQuery({ text: 'Creating pool…' });
+    await ctx.editMessageText('⏳ Creating Uniswap v4 pool + minting…').catch(() => undefined);
+    const prep: string[] = [];
     try {
-      const { createV4PoolAndMintSingleSided, CREATE_V4_FEE } = await import('../chain/v4.js');
-      const result = await createV4PoolAndMintSingleSided({
-        chainId: s.chainId,
-        memeToken: meme,
-        quoteToken: s.createV4Quote,
-        depositToken: deposit,
-        balancePercent: s.balancePercent,
-        sizeMode: s.sizeMode,
-        fixedAmountHuman: s.fixedAmountHuman,
-        widthPercent: s.widthPercent,
-        fee: s.createV4Fee ?? CREATE_V4_FEE,
-        tickSpacing: s.createV4TickSpacing,
-      });
+      const { isStableToken, prepareStableDepositForMint } = await import('../chain/swap.js');
+      const stableQuote = isStableToken(chainId, quote);
+      const quoteHuman = Number(plan.quoteRaw) / 10 ** plan.quoteDecimals;
+      if (stableQuote && plan.shortQuote) {
+        const r = await prepareStableDepositForMint({
+          chainId,
+          stableToken: quote,
+          sizeMode: 'fixed',
+          balancePercent: 100,
+          fixedAmountHuman: quoteHuman * 1.01,
+          autoSwap: prefs.autoSwapEthToStable,
+        });
+        prep.push(...r.lines);
+      }
+      const { createV4PoolAndMintSingleSided, ensureCreateV4Pool, formatV4FeePercent } = await import('../chain/v4.js');
+      const feeUsed = s.createV4Fee!;
+      const spacing = s.createV4TickSpacing!;
+      const initPrice = plan.exists ? undefined : (plan.initPrice ?? undefined);
 
-      const depMeta = await getTokenMeta(s.chainId, deposit);
-      const depHuman = humanToFloat(result.depositAmount, depMeta.decimals);
-      const depUsd = ((await getTokenPriceUsd(s.chainId, deposit)) ?? 0) * depHuman;
+      type Leg = { token: Address; raw: bigint; decimals: number };
+      let tokenId: bigint;
+      let hash: string;
+      let txLink: string;
+      let poolAddress: string;
+      let token0: Address;
+      let token1: Address;
+      let fee: number;
+      let tickLower: number;
+      let tickUpper: number;
+      const legs: Leg[] = [];
 
-      recordOpenPosition({
-        chainId: s.chainId,
-        tokenId: result.tokenId.toString(),
-        poolAddress: String(result.poolAddress),
-        token0: result.token0,
-        token1: result.token1,
-        fee: result.fee,
-        tickLower: result.tickLower,
-        tickUpper: result.tickUpper,
-        protocol: 'v4',
-        dex: 'uniswap',
-      });
-      recordLedger({
-        chainId: s.chainId,
-        tokenId: result.tokenId.toString(),
-        kind: 'deposit',
-        tokenAddress: deposit,
-        amountRaw: result.depositAmount.toString(),
-        amountHuman: depHuman,
-        usd: depUsd,
-        txHash: result.hash,
-        protocol: 'v4',
-        dex: 'uniswap',
-      });
+      if (side === 'double') {
+        const pool = await ensureCreateV4Pool({ chainId, memeToken: meme, quoteToken: quote, fee: feeUsed, tickSpacing: spacing, initQuotePerMeme: initPrice });
+        const { mintDoubleSided } = await import('../chain/doubleSided.js');
+        const r = await mintDoubleSided({
+          chainId,
+          protocol: 'v4',
+          poolAddress: pool.poolId,
+          poolKey: pool.poolKey,
+          memeToken: meme,
+          rangePercent: s.cv4Range ?? 50,
+          sizeMode: s.cv4SizeMode === 'fixed' ? 'fixed' : 'percent',
+          balancePercent: s.cv4Pct ?? 100,
+          fixedAmountHuman: s.cv4Fixed ?? 0,
+          autoSwapStable: prefs.autoSwapEthToStable,
+        });
+        ({ tokenId, hash, txLink, tickLower, tickUpper, fee } = r);
+        poolAddress = String(r.poolAddress);
+        token0 = r.token0;
+        token1 = r.token1;
+        legs.push({ token: r.memeToken, raw: r.memeAmount, decimals: r.memeDecimals }, { token: r.quoteToken, raw: r.quoteAmount, decimals: r.quoteDecimals });
+      } else {
+        const deposit = side === 'token' ? meme : quote.toLowerCase() === NATIVE_TOKEN.toLowerCase() ? CHAINS[chainId].wrapped : quote;
+        const tokenPct = side === 'token' && s.cv4SizeMode !== 'fixed';
+        const r = await createV4PoolAndMintSingleSided({
+          chainId,
+          memeToken: meme,
+          quoteToken: quote,
+          depositToken: deposit,
+          sizeMode: tokenPct ? 'percent' : 'fixed',
+          balancePercent: s.cv4Pct ?? 100,
+          fixedAmountHuman: s.cv4Fixed ?? 0,
+          widthPercent: plan.widthPercent,
+          fee: feeUsed,
+          tickSpacing: spacing,
+          initQuotePerMeme: initPrice,
+        });
+        ({ tokenId, hash, txLink, tickLower, tickUpper, fee } = r);
+        poolAddress = String(r.poolAddress);
+        token0 = r.token0;
+        token1 = r.token1;
+        const dm = await getTokenMeta(chainId, deposit);
+        legs.push({ token: deposit, raw: r.depositAmount, decimals: dm.decimals });
+      }
 
-      const meta0 = await getTokenMeta(s.chainId, result.token0);
-      const meta1 = await getTokenMeta(s.chainId, result.token1);
-      const core = new Set(['WETH', 'WBNB', 'USDC', 'USDG', 'USDT', 'ETH', 'BNB']);
-      const name = !core.has(meta0.symbol.toUpperCase())
-        ? meta0.symbol
-        : !core.has(meta1.symbol.toUpperCase())
-          ? meta1.symbol
-          : `${meta0.symbol}/${meta1.symbol}`;
-      setPositionLabel(s.chainId, result.tokenId.toString(), name, 'v4', 'uniswap');
-
-      const compact = formatCompactRange({
-        chainId: s.chainId,
-        token0: result.token0,
-        token1: result.token1,
-        decimals0: meta0.decimals,
-        decimals1: meta1.decimals,
-        symbol0: meta0.symbol,
-        symbol1: meta1.symbol,
-        tickLower: result.tickLower,
-        tickUpper: result.tickUpper,
-        currentTick: result.currentTick,
-      });
-      const uniLink = uniswapPositionUrl(s.chainId, result.tokenId, 'v4', 'uniswap');
-
-      const feeUsed = s.createV4Fee ?? CREATE_V4_FEE;
-      s.createV4Meme = undefined;
-      s.createV4Quote = undefined;
-      s.createV4PreviewText = undefined;
-      s.createV4Fee = undefined;
-      s.createV4TickSpacing = undefined;
-      resetFlow(ctx.from!.id);
-      getSession(ctx.from!.id).chainId = s.chainId;
-
+      const tid = tokenId.toString();
+      recordOpenPosition({ chainId, tokenId: tid, poolAddress, token0, token1, fee, tickLower, tickUpper, protocol: 'v4', dex: 'uniswap' });
+      let usd = 0;
+      const amountLines: string[] = [];
+      for (const l of legs) {
+        const meta = await getTokenMeta(chainId, l.token);
+        const h = humanToFloat(l.raw, l.decimals);
+        const px = (await getTokenPriceUsd(chainId, l.token)) ?? 0;
+        usd += h * px;
+        amountLines.push(`${meta.symbol}  ${trimAmt(h)}`);
+        recordLedger({ chainId, tokenId: tid, kind: 'deposit', tokenAddress: l.token, amountRaw: l.raw.toString(), amountHuman: h, usd: h * px, txHash: hash, protocol: 'v4', dex: 'uniswap' });
+      }
+      setPositionLabel(chainId, tid, plan.memeSym, 'v4', 'uniswap');
+      const { createRangeLabel } = await import('./createPool.js');
+      const rangeTag = createRangeLabel(side, s.cv4Range ?? 50);
+      const created = !plan.exists;
+      clearCreateV4(s);
+      resetFlow(uid);
+      getSession(uid).chainId = chainId;
       await ctx.reply(
-        `✅ <b>Pool created + deploy success</b> · ${escHtml(name)} #${result.tokenId}\n` +
-          `Fee ${(feeUsed / 10_000).toFixed(feeUsed % 100 === 0 ? 2 : 3)}% · init ~1% below market\n` +
-          `Range: ${escHtml(compact)}\n` +
-          `Deposited ~${formatUnits(result.depositAmount, depMeta.decimals)} ${escHtml(depMeta.symbol)} (${formatUsd(depUsd)})\n` +
-          `${txLineHtml([result.txLink])}`,
+        `✅ <b>${created ? 'Pool created + deploy success' : 'Deploy success'}</b> · ${escHtml(plan.memeSym)} · ${side === 'double' ? 'Double' : side === 'token' ? `${escHtml(plan.memeSym)} side` : `${escHtml(plan.quoteSym)} side`} · ${escHtml(rangeTag)}\n` +
+          `────────────\n` +
+          `<pre>${escHtml(amountLines.join('\n'))}</pre>\n` +
+          `Modal  <b>${formatUsd(usd)}</b> · #${tid}\n` +
+          `Fee ${escHtml(formatV4FeePercent(feeUsed))} · v4\n` +
+          (prep.length ? `${escHtml(prep.join('\n'))}\n` : '') +
+          `${txLineHtml([txLink])}`,
         { parse_mode: 'HTML', link_preview_options: { is_disabled: true }, reply_markup: new InlineKeyboard().text('📊 Positions', 'evm:pos') },
       );
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       console.error('[createv4 failed]', msg);
-      await ctx.reply(`Create v4 failed:\n${msg.slice(0, 500)}`);
+      await ctx.reply(`❌ Create v4 failed\n${msg.slice(0, 400)}`, {
+        reply_markup: new InlineKeyboard().text('🔄 Back to panel', 'cv4:refresh').text('❌ Cancel', 'createv4:cancel'),
+      });
     }
   });
 
@@ -5174,23 +5500,53 @@ export function createBot(): Bot {
       return;
     }
 
-    // Custom v4 create fee %
-    if (s.step === 'await_create_v4_fee') {
+    // 🆕 Create v4 panel: typed fee / amount / range / init price. The reply and the prompt are
+    // deleted, the panel is updated in place.
+    if (s.step === 'await_create_v4_fee' || s.step === 'await_cv4_amount' || s.step === 'await_cv4_range' || s.step === 'await_cv4_init') {
+      const step = s.step;
+      let err: string | null = null;
+      const num = Number(text.replace(/,/g, '.').replace(/[%\s±+]/g, '').replace(/^-/, ''));
+      if (step === 'await_create_v4_fee') {
+        try {
+          const { parseV4FeePercent, suggestTickSpacingForFee } = await import('../chain/v4.js');
+          s.createV4Fee = parseV4FeePercent(text);
+          s.createV4TickSpacing = suggestTickSpacingForFee(s.createV4Fee);
+        } catch (e) {
+          err = e instanceof Error ? e.message : String(e);
+        }
+      } else if (step === 'await_cv4_amount') {
+        if (!(num > 0 && num < 1e15)) err = 'Send a positive amount, e.g. 250';
+        else {
+          s.cv4SizeMode = 'fixed';
+          s.cv4Fixed = Number(num.toPrecision(12));
+          if ((s.cv4Side ?? 'quote') === 'quote') setUserPrefs(ctx.from!.id, cv4IsNativeQuote(s) ? { fixedAmountNative: s.cv4Fixed } : { fixedAmountStable: s.cv4Fixed });
+        }
+      } else if (step === 'await_cv4_range') {
+        if (!(num > 0 && num <= 100)) err = 'Send 1–100, e.g. 42';
+        else s.cv4Range = Math.round(num * 10) / 10;
+      } else {
+        const { parseInitPriceInput } = await import('./createPool.js');
+        const v = parseInitPriceInput(text);
+        if (!v) err = 'Send a price (0.000147) or a % vs market (-2%, +3%)';
+        else if ('price' in v) s.cv4Init = v.price;
+        else {
+          const plan = await planFor({ ...s, cv4Init: undefined } as UserSession).catch(() => null);
+          if (!plan?.market) err = 'No market price · send the price itself';
+          else s.cv4Init = plan.market * (1 + v.pct / 100);
+        }
+      }
+      try { await ctx.deleteMessage(); } catch { /* ignore */ }
+      if (err) {
+        await ctx.reply(`⚠️ ${err}`).then((m) => setTimeout(() => ctx.api.deleteMessage(m.chat.id, m.message_id).catch(() => undefined), 6000));
+        return;
+      }
+      if (s.cv4PromptId && ctx.chat) await ctx.api.deleteMessage(ctx.chat.id, s.cv4PromptId).catch(() => undefined);
+      s.cv4PromptId = undefined;
+      s.step = 'confirm_create_v4';
       try {
-        const { parseV4FeePercent, suggestTickSpacingForFee, formatV4FeePercent } =
-          await import('../chain/v4.js');
-        const fee = parseV4FeePercent(text);
-        s.createV4Fee = fee;
-        s.createV4TickSpacing = suggestTickSpacingForFee(fee);
-        s.step = 'confirm_create_v4';
-        await ctx.reply(
-          `Fee set to **${formatV4FeePercent(fee)}** (spacing ${s.createV4TickSpacing}).`,
-          { parse_mode: 'Markdown' },
-        );
-        await showCreateV4Preview(ctx, s);
+        await showCreateV4Panel(ctx, s);
       } catch (e) {
-        const msg = e instanceof Error ? e.message : String(e);
-        await ctx.reply(`${msg}\nTry again (e.g. \`3.66\`) or /cancel.`);
+        await ctx.reply(`⚠️ ${(e instanceof Error ? e.message : String(e)).slice(0, 300)}`);
       }
       return;
     }
@@ -8266,14 +8622,14 @@ async function startMintFromCa(
       .text('🆕 Create v4 pool + mint', 'createv4:preview')
       .row()
       .text('❌ Cancel', 'createv4:cancel');
+    clearCreateV4(s);
     s.createV4Meme = ca;
     s.createV4Quote = quote;
     s.step = 'confirm_create_v4';
     await ctx.reply(
       `No Uniswap${s.chainId === 56 ? '/PancakeSwap' : ''} pools with TVL ≥ $${prefs.minTvlUsd.toLocaleString()} ` +
         `on ${CHAINS[s.chainId].name}.\n\n` +
-        `You can <b>create a Uniswap v4 pool</b> (1% fee) initialized <b>1% below</b> DexScreener market, ` +
-        `then mint single-sided LP with your deposit settings.`,
+        `🆕 Create a Uniswap v4 pool: pick pair, side, amount and range on the next screen.`,
       { reply_markup: kb, parse_mode: 'HTML' },
     );
     return;
@@ -8286,6 +8642,7 @@ async function startMintFromCa(
   s.createV4Meme = undefined;
   s.step = 'pick_pool';
   const kb = poolPickerKeyboard(s.pools);
+  clearCreateV4(s);
   s.createV4Meme = ca;
   s.createV4Quote = primaryStableAddress(s.chainId) ?? CHAINS[s.chainId].wrapped;
   await ctx.reply(`Found ${s.pools.length} pool(s). Pick one (or create v4):`, {

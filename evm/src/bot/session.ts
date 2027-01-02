@@ -30,6 +30,9 @@ export type FlowStep =
   | 'confirm_create_v4'
   | 'pick_create_v4_fee'
   | 'await_create_v4_fee'
+  | 'await_cv4_amount'
+  | 'await_cv4_range'
+  | 'await_cv4_init'
   | 'await_settings_mintvl'
   | 'pick_close'
   | 'await_bridge_amount'
@@ -98,6 +101,16 @@ export type UserSession = {
   /** v4 fee in hundredths of a bip (10000 = 1%) */
   createV4Fee?: number;
   createV4TickSpacing?: number;
+  /** 🆕 Create v4 panel: side, range preset (-/+/±%), custom first price, amount */
+  cv4Side?: 'quote' | 'token' | 'double';
+  cv4Range?: number;
+  cv4Init?: number;
+  cv4SizeMode?: 'fixed' | 'percent';
+  cv4Fixed?: number;
+  cv4Pct?: number;
+  /** panel message (edited in place after a typed value) + the open prompt */
+  cv4PanelId?: number;
+  cv4PromptId?: number;
   /** true when user tapped Asset… (keep choice); false for Dep Auto re-pick */
   depositUserPicked?: boolean;
   /** Note from auto deposit-resolution (e.g. "picked WETH — no funded stable leg"),
@@ -289,6 +302,23 @@ export function resetFlow(userId: number): void {
   s.sizeMode = sizeMode;
   s.fixedAmountHuman = fixedAmountHuman;
   s.depositMode = depositMode;
+}
+
+/** Drop every 🆕 Create v4 panel value (fee, side, range, amount, prompts). */
+export function clearCreateV4(s: UserSession): void {
+  s.createV4Meme = undefined;
+  s.createV4Quote = undefined;
+  s.createV4PreviewText = undefined;
+  s.createV4Fee = undefined;
+  s.createV4TickSpacing = undefined;
+  s.cv4Side = undefined;
+  s.cv4Range = undefined;
+  s.cv4Init = undefined;
+  s.cv4SizeMode = undefined;
+  s.cv4Fixed = undefined;
+  s.cv4Pct = undefined;
+  s.cv4PanelId = undefined;
+  s.cv4PromptId = undefined;
 }
 
 export function clearSession(userId: number): void {
