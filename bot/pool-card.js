@@ -40,10 +40,10 @@ const usd = (v) => {
 };
 const pct = (v) => (v == null || !Number.isFinite(Number(v)) ? "-" : `${Number(Number(v).toFixed(2))}%`);
 
-/** Which token LPs earn fees in (pool_config.collect_fee_mode): 1 = token Y only, else both. */
+/** Which token LPs earn fees in (pool_config.collect_fee_mode): 1 = token Y only, else both. Real symbols, no jargon. */
 export function feeModeLabel(p) {
   const mode = p?.collect_fee_mode;
-  if (mode === 1) return `Quote only${p.token_y?.symbol ? ` (${p.token_y.symbol})` : ""}`;
+  if (mode === 1) return "Quote";
   if (mode === 0) return "Base + Quote";
   return null;
 }
@@ -66,7 +66,7 @@ function drawColumn(ctx, x, y, w, title, accent, pools, start, kind, maxTvl) {
   if (!pools.length) {
     ctx.fillStyle = MUTED;
     ctx.font = `600 20px ${FONT}`;
-    ctx.fillText("Tidak ada pool", x + 6, cy + 40);
+    ctx.fillText("No pools", x + 6, cy + 40);
     return;
   }
   pools.forEach((p, i) => {
@@ -94,8 +94,8 @@ function drawColumn(ctx, x, y, w, title, accent, pools, start, kind, maxTvl) {
     ctx.font = `600 16px ${FONT}`;
     const step = kind === "pro" ? `Tick ${p.tick_spacing ?? "-"}` : `Bin ${p.bin_step ?? "-"}`;
     ctx.fillText(`${step}  ·  Fee ${pct(p.fee_pct)}`, x + 72, cy + 62);
-    // fee token pill: Base + Quote / Quote only
-    const mode = feeModeLabel(p);
+    // fee token pill only on quote-only pools ("Q"); base + quote pools need no pill
+    const mode = p.collect_fee_mode === 1 ? "Q" : null;
     if (mode) {
       ctx.font = `700 14px ${FONT}`;
       const tw = ctx.measureText(mode).width;

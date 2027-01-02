@@ -5,7 +5,6 @@ import { loadSettings, saveSettings, addPosition } from "../store.js";
 import { getSession, resetSession, resetSession as resetSessionNow } from "./session.js";
 import config from "../config.js";
 import { txSteps, fmtNum, fmtUsd, shortAddr, txLine, strategyLabel } from "./format.js";
-import { feeModeLabel } from "./pool-card.js";
 import { getActiveColumnPro, deployPositionPro } from "../engine/dlmmPro.js";
 import { log } from "../logger.js";
 import { MAX_PRESETS, parseAmountPresets, parseRangePresets, rangePresetLabel, isRangePreset } from "./presets.js";
@@ -33,7 +32,7 @@ async function onMintInput(text) {
   const mint = text.trim();
   if (!BASE58_RE.test(mint)) {
     getSession().awaitingText = onMintInput;
-    return sendMessage("Itu bukan address base58 yang valid. Paste ulang token mint:");
+    return sendMessage("Not a valid mint address. Paste the token mint again:");
   }
   const status = await sendMessage("🔎 Searching for pools...");
   const statusId = status?.result?.message_id;
@@ -41,7 +40,7 @@ async function onMintInput(text) {
   if (!classic.length && !pro.length) {
     getSession().awaitingText = onMintInput;
     const why = errors.length ? `\n(${errors.join("; ")})` : "";
-    const t = `Tidak ada pool DLMM / DLMM Pro untuk token itu. Coba mint lain:${why}`;
+    const t = `No DLMM / DLMM Pro pools for this token. Send another mint:${why}`;
     return statusId ? editMessageWithButtons(t, statusId, [CANCEL_ROW]) : sendMessage(t);
   }
   const s = getSession();
@@ -116,16 +115,12 @@ const padR = (v, n) => `${String(v)} `.padEnd(n);
 export function poolListHtml(classic, pro, errors = []) {
   const all = [...classic, ...pro];
   const names = [...new Set(all.map((p) => p.name).filter(Boolean))];
-  const modes = new Set(all.map((p) => p.collect_fee_mode).filter((m) => m === 0 || m === 1));
-  const mixedModes = modes.size > 1;
+  // Quote-only pools get a "Q" tag; base + quote pools need no note.
+  const mixedModes = all.some((p) => p.collect_fee_mode === 1);
   const multiPair = names.length > 1;
   const quoteOf = (p) => p.token_y?.symbol || String(p.name || "").split("-")[1] || "?";
-  const head = [`🚀 <b>Pilih pool</b>${names.length === 1 ? ` · <b>${esc(names[0])}</b>` : ""}`];
-  if (modes.size === 1) head.push(`Fee masuk: <b>${esc(feeModeLabel(all.find((p) => p.collect_fee_mode != null)))}</b>`);
-  else if (mixedModes) {
-    const quotes = [...new Set(all.filter((p) => p.collect_fee_mode === 1).map(quoteOf))].join("/");
-    head.push(`<b>Q</b> = fee cuma masuk ${esc(quotes || "quote")}. Tanpa Q = fee masuk token + ${esc(quotes || "quote")}.`);
-  }
+  const head = [`🚀 <b>Select pool</b>${names.length === 1 ? ` · <b>${esc(names[0])}</b>` : ""}`];
+  if (mixedModes) head.push("<b>Q</b> = quote");
   // "#" column: "1." or "3.Q"; widened when there are 10+ pools.
   const numW = all.length >= 10 ? (mixedModes ? 6 : 4) : mixedModes ? 5 : 3;
   const cols = (n, step, fee, tvl, vol, f24, q) =>
@@ -140,11 +135,11 @@ export function poolListHtml(classic, pro, errors = []) {
   };
   rows.push(rule("DLMM · bin"));
   if (classic.length) classic.forEach((p) => line(p, p.bin_step));
-  else rows.push("Tidak ada pool DLMM");
+  else rows.push("No DLMM pools");
   rows.push("", "═".repeat(Math.max(...rows.map((l) => [...l].length))), "", rule("DLMM PRO · tick"));
   if (pro.length) pro.forEach((p) => line(p, p.tick_spacing));
-  else rows.push("Tidak ada pool DLMM Pro");
-  const out = [...head, `<pre>${esc(rows.join("\n"))}</pre>`, "Tap nomor pool di bawah untuk pilih."];
+  else rows.push("No DLMM Pro pools");
+  const out = [...head, `<pre>${esc(rows.join("\n"))}</pre>`, "Tap a pool number below."];
   if (errors.length) out.push(`⚠️ <i>${esc(errors.join("; "))}</i>`);
   return out.join("\n");
 }
@@ -280,7 +275,7 @@ export function panelButtons(d, settings) {
     ],
     [{ text: "⚙️ Preset amount & range", callback_data: "dep:ps" }],
     [{ text: "✅ Lanjut", callback_data: "dep:ok" }],
-    [{ text: "↩️ Pilih pool", callback_data: "dep:back" }, { text: "❌ Batal", callback_data: "cancel" }],
+    [{ text: "↩️ Pools", callback_data: "dep:back" }, { text: "❌ Batal", callback_data: "cancel" }],
   ];
 }
 

@@ -230,7 +230,7 @@ async function showMintChooserStep(
   const side = s.lpSide ?? 'quote';
   const hasToken = BigInt(s.tokenBalRaw ?? '0') > 0n;
   if (hasToken) {
-    const q = s.quoteDepositSymbol ?? 'Quote';
+    const q = s.quoteDepositSymbol ?? 'Deposit';
     const t = s.tokenSym ?? 'Token';
     kb.text('🧭 Side', 'noop').row();
     kb
@@ -2481,8 +2481,8 @@ export function createBot(): Bot {
       if ((arg === 'inf') !== above) {
         await ctx.answerCallbackQuery({
           text: above
-            ? 'Deposit token: range di atas harga, pakai ∞.'
-            : `Deposit ${s.depositSymbol ?? 'quote'}: range di bawah harga, pakai Max -100%.`,
+            ? 'Token deposit sits above the price · use ∞'
+            : `${s.depositSymbol ?? 'Deposit'} sits below the price · use Max -100%`,
           show_alert: true,
         });
         return;

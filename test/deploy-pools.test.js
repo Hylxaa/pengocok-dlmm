@@ -55,7 +55,7 @@ test("pool card renders a PNG for both columns, and for one empty side", async (
 test("'<$1' is escaped and only b/i/pre tags remain", () => {
   const html = poolListHtml([], [P("p", 0.00003, { kind: "pro", tick_spacing: 256, fee_pct: 5 })], ["Pro: <timeout>"]);
   assert.match(html, /&lt;\$1/);
-  assert.match(html, /Tidak ada pool DLMM\n/);
+  assert.match(html, /No DLMM pools\n/);
   for (const m of html.matchAll(/<(\/?)([^>\s]*)/g)) assert.ok(["b", "i", "pre"].includes(m[2]), `bad tag <${m[1]}${m[2]}`);
 });
 
@@ -63,17 +63,17 @@ test("'<$1' is escaped and only b/i/pre tags remain", () => {
 test("pool table: one row per pool, fee mode in the header or Q per row, columns never touch", async () => {
   const { feeModeLabel } = await import("../bot/pool-card.js");
   assert.equal(feeModeLabel({ collect_fee_mode: 0 }), "Base + Quote");
-  assert.equal(feeModeLabel({ collect_fee_mode: 1, token_y: { symbol: "SOL" } }), "Quote only (SOL)");
+  assert.equal(feeModeLabel({ collect_fee_mode: 1 }), "Quote");
   assert.equal(feeModeLabel({}), null, "unknown mode shows nothing instead of guessing");
   const one = poolListHtml([P("a", 208, { name: "GOAT-SOL", bin_step: 125, fee_pct: 5, volume_24h: 4537, fees_24h: 257, collect_fee_mode: 0 })], []);
-  assert.match(one, /Pilih pool<\/b> · <b>GOAT-SOL<\/b>/);
-  assert.match(one, /Fee masuk: <b>Base \+ Quote<\/b>/);
+  assert.match(one, /Select pool<\/b> · <b>GOAT-SOL<\/b>/);
+  assert.doesNotMatch(one, /Fees in|Base|Quote|<b>Q<\/b>/, "base + quote pools need no note");
   const table = one.match(/<pre>([\s\S]*)<\/pre>/)[1].split("\n");
   assert.equal(table[0].replace(/\s+/g, " ").trim(), "# Step Fee TVL Vol24 Fee24");
   assert.equal(table.find((l) => l.startsWith("1.")).replace(/\s+/g, " ").trim(), "1. 125 5% $208 $4.5K $257");
   const mk = (o) => P("m", 123456789, { name: "X-SOL", fee_pct: 0.25, volume_24h: 999e6, fees_24h: 12.3e6, collect_fee_mode: 0, token_y: { symbol: "SOL" }, ...o });
   const mixed = poolListHtml([mk({ bin_step: 100 }), mk({ bin_step: 80, name: "X-USDC", token_y: { symbol: "USDC" }, collect_fee_mode: 1 })], []);
-  assert.match(mixed, /<b>Q<\/b> = fee cuma masuk USDC\. Tanpa Q = fee masuk token \+ USDC\./, "the Q legend says what Q means");
+  assert.match(mixed, /<b>Q<\/b> = quote\n/, "the Q legend is one short line");
   const rows = mixed.match(/<pre>([\s\S]*)<\/pre>/)[1].split("\n");
   assert.ok(rows.some((l) => /^2\.Q +USDC +80 /.test(l)), "quote-only row tagged '2.Q', pair column shown when pairs differ");
   assert.ok(rows.some((l) => /^1\. +SOL +100 /.test(l)), "number has a dot after it");
