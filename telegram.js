@@ -283,7 +283,7 @@ export async function answerCallbackQuery(callbackQueryId, text = "") {
 // transactions (deploy, exit, claim, reposition, withdraw & add) start in order but then run on
 // their own, so a 30-60 s exit no longer freezes every other button. A second tap on the same
 // action message waits for the first.
-const SLOW_ACTION = /^(dep:go|pos:xg|pos:xsg|pos:cg|pos:cs|pos:rpg|flip:g)(:|$)/;
+const SLOW_ACTION = /^(dep:go|pos:xg|pos:xsg|pos:cg|pos:cs|pos:rpg|flip:g|tok:go)(:|$)/;
 let mainLane = Promise.resolve();
 const actionLanes = new Map();
 

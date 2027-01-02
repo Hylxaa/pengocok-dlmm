@@ -41,6 +41,7 @@ function skipSet(chainId: SupportedChainId): Set<string> {
  */
 export async function listNonCoreTokens(
   chainId: SupportedChainId,
+  minUsd = 0.5,
 ): Promise<WalletToken[]> {
   const owner = getHotWalletAddress();
   const skip = skipSet(chainId);
@@ -67,7 +68,7 @@ export async function listNonCoreTokens(
       if (human <= 0) continue;
       const px = (await getTokenPriceUsd(chainId, addr)) ?? 0;
       const valueUsd = human * px;
-      if (valueUsd < 0.5) continue; // skip dust tokens
+      if (valueUsd < minUsd) continue; // skip dust tokens
       out.push({
         address: addr,
         symbol: meta.symbol,
@@ -85,7 +86,7 @@ export async function listNonCoreTokens(
   return out;
 }
 
-async function discoverTokenAddresses(
+export async function discoverTokenAddresses(
   chainId: SupportedChainId,
   owner: Address,
 ): Promise<Address[]> {

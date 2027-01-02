@@ -295,12 +295,12 @@ test("deploy panel shows the wallet balance and warns when it does not cover the
   const base = { pool, strategy: "spot", amount_sol: 5, range: { type: "pct", pct: 50, up: 0 } };
   const ok = d.panelHtml({ ...base, balance: { sol: 12.3456789 } }, settings);
   assert.match(ok, /👛 Balance · <b>12\.3457 SOL<\/b>/);
-  assert.doesNotMatch(ok, /Kurang/);
+  assert.doesNotMatch(ok, /Short/);
   const low = d.panelHtml({ ...base, balance: { sol: 4.2 } }, settings);
   assert.match(low, /👛 Balance · <b>4\.2 SOL<\/b>/);
   const need = d.deployNeed(base);
   assert.ok(need > 5);
-  assert.match(low, new RegExp(`Kurang <b>${String(Number((need - 4.2).toFixed(4)))} SOL</b>`));
+  assert.match(low, new RegExp(`Short <b>${String(Number((need - 4.2).toFixed(4)))} SOL</b>`));
   const none = d.panelHtml({ ...base, balance: null }, settings);
   assert.match(none, /Balance · <i>gagal dibaca<\/i>/);
 });

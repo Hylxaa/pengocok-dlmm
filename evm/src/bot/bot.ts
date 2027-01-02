@@ -28,7 +28,7 @@ import {
   type SupportedChainId,
 } from '../config.js';
 import { requireAuth } from './auth.js';
-import { closeCaption, liveCaption, escHtml, txA, txLineHtml } from './txLinks.js';
+import { closeCaption, liveCaption, escHtml, txA, txLineHtml, txStepsHtml } from './txLinks.js';
 import {
   getSession,
   resetFlow,
@@ -2440,8 +2440,8 @@ export function createBot(): Bot {
       s.step = arg === 'r' ? 'await_mintpreset_range' : native ? 'await_mintpreset_native' : 'await_mintpreset_stable';
       await ctx.reply(
         arg === 'r'
-          ? '✏️ Ketik range baru (persen), dipisah spasi (maks 4):\n-30% -50% -80%'
-          : `✏️ Ketik amount baru, dipisah spasi (maks 4):\n${native ? '0.1 0.2 0.5' : '100 300 500'}`,
+          ? '✏️ Send new ranges (%), space separated (max 4)\ne.g. -30% -50% -80%'
+          : `✏️ Send new amounts, space separated (max 4)\ne.g. ${native ? '0.1 0.2 0.5' : '100 300 500'}`,
         { reply_markup: new InlineKeyboard().text('⬅️ Kembali', 'mint:presets') },
       );
       return;
@@ -2524,7 +2524,7 @@ export function createBot(): Bot {
       kb.text(mark(s.lpSide === 'token', `${s.tokenSym} (token side)`), `mint:asset:${s.tokenCa}`).row();
     }
     kb.text('⬅️ Kembali', 'mint:preview');
-    await editWizardStep(ctx, `💱 Change asset\nPool: ${pool.label}\nPilih asset yang mau di-deposit:`, kb);
+    await editWizardStep(ctx, `💱 Change asset\nPool: ${pool.label}\nSelect the asset to deposit:`, kb);
   });
 
   bot.callbackQuery(/^mint:asset:(0x[a-fA-F0-9]{40})$/, async (ctx) => {
@@ -2732,7 +2732,7 @@ export function createBot(): Bot {
     s.step = 'await_mint_width';
     await ctx.answerCallbackQuery();
     await ctx.reply(
-      `✏️ Ketik range custom dalam persen (1–100, 100 = Max/∞), mis: \`42\`.`,
+      `✏️ Send a custom range in % (1–100, 100 = Max/∞)\ne.g. \`42\``,
       { parse_mode: 'Markdown', reply_markup: new InlineKeyboard().text('⬅️ Kembali', 'mint:panel') },
     );
   });
@@ -2770,7 +2770,7 @@ export function createBot(): Bot {
     const dep = s.depositSymbol ?? 'deposit token';
     await ctx.answerCallbackQuery();
     await ctx.reply(
-      `✏️ Ketik amount custom dalam ${dep}, mis: \`0.15\`.`,
+      `✏️ Send a custom amount in ${dep}\ne.g. \`0.15\``,
       { parse_mode: 'Markdown', reply_markup: new InlineKeyboard().text('⬅️ Kembali', 'mint:panel') },
     );
   });
@@ -3390,7 +3390,7 @@ export function createBot(): Bot {
     s.tpslTokenId = ctx.match![3]!;
     await ctx.answerCallbackQuery();
     await ctx.reply(
-      `🎯 Set TP/SL #${ctx.match![3]}\nKetik TP dan SL dalam persen, contoh: 10 15\n(TP +10%, SL -15%). Ketik off buat matiin.`,
+      `🎯 Set TP/SL #${ctx.match![3]}\nSend TP and SL in %, e.g. 10 15 (TP +10%, SL -15%)\nSend off to disable.`,
       { reply_markup: { force_reply: true } },
     );
   });
@@ -4673,6 +4673,97 @@ export function createBot(): Bot {
     const rendered = await handleList(ctx);
     if (rendered?.hasPositions) await startLiveList(ctx, ctx.chat.id, rendered.messageId);
   });
+  // 🪙 Tokens: leftover tokens in the wallet (>= $0.3), Swap all → native / → stable.
+  const tokBusy = new Set<number>();
+  const tokKb = (has: boolean, native: string, stable: string) => {
+    const kb = new InlineKeyboard();
+    if (has) kb.text(`⚡ Swap all → ${native}`, 'evm:tok:cf:eth').text(`⚡ Swap all → ${stable}`, 'evm:tok:cf:usdg').row();
+    return kb.text('🔄 Refresh', 'evm:tok').text('⬅️ Menu', 'evm:menu');
+  };
+  const tokEdit = async (ctx: Context, html: string, kb: InlineKeyboard) => {
+    const opts = { parse_mode: 'HTML' as const, reply_markup: kb, link_preview_options: { is_disabled: true } };
+    try {
+      await ctx.editMessageText(html, opts);
+    } catch (e) {
+      if (e instanceof GrammyError && e.description.includes('message is not modified')) return;
+      await ctx.reply(html, opts);
+    }
+  };
+  bot.callbackQuery('evm:tok', async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery({ text: 'Scanning…' });
+    const s = syncSessionFromPrefs(ctx.from!.id);
+    const c = CHAINS[s.chainId];
+    const { scanEvmTokens, evmTokensText } = await import('./walletTokens.js');
+    try {
+      const tokens = await scanEvmTokens(s.chainId);
+      await tokEdit(ctx, evmTokensText(c.name, tokens), tokKb(tokens.length > 0, c.nativeSymbol, primaryStableSymbol(s.chainId)));
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      await tokEdit(ctx, `⚠️ Scan failed: ${escHtml(msg.slice(0, 200))}`, tokKb(false, c.nativeSymbol, primaryStableSymbol(s.chainId)));
+    }
+  });
+  bot.callbackQuery(/^evm:tok:cf:(eth|usdg)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    await ctx.answerCallbackQuery();
+    const s = syncSessionFromPrefs(ctx.from!.id);
+    const mode = ctx.match![1] as 'eth' | 'usdg';
+    const { scanEvmTokens, MIN_TOKEN_USD } = await import('./walletTokens.js');
+    const tokens = await scanEvmTokens(s.chainId);
+    const dest = mode === 'eth' ? CHAINS[s.chainId].nativeSymbol : primaryStableSymbol(s.chainId);
+    if (!tokens.length) {
+      await tokEdit(ctx, `✨ Wallet clean · no tokens above $${MIN_TOKEN_USD.toFixed(2)}`, tokKb(false, CHAINS[s.chainId].nativeSymbol, primaryStableSymbol(s.chainId)));
+      return;
+    }
+    const total = tokens.reduce((a, t) => a + t.usd, 0);
+    const names = tokens.slice(0, 6).map((t) => t.symbol).join(', ') + (tokens.length > 6 ? ', …' : '');
+    const html = [
+      `⚡ <b>Swap all → ${escHtml(dest)}</b> · ${escHtml(CHAINS[s.chainId].name)}`,
+      '────────────',
+      `Tokens    <b>${tokens.length}</b> (${escHtml(names)})`,
+      `Value     <b>$${total.toFixed(2)}</b>`,
+      '',
+      `Sells every token above $${MIN_TOKEN_USD.toFixed(2)} to ${escHtml(dest)} · KyberSwap · max slippage 3%`,
+    ].join('\n');
+    await tokEdit(ctx, html, new InlineKeyboard().text('✅ Konfirmasi', `evm:tok:go:${mode}`).text('⬅️ Kembali', 'evm:tok'));
+  });
+  bot.callbackQuery(/^evm:tok:go:(eth|usdg)$/, async (ctx) => {
+    if (!(await requireAuth(ctx))) return;
+    const uid = ctx.from!.id;
+    if (tokBusy.has(uid)) {
+      await ctx.answerCallbackQuery({ text: 'Swap in progress' });
+      return;
+    }
+    tokBusy.add(uid);
+    await ctx.answerCallbackQuery();
+    try {
+      const s = syncSessionFromPrefs(uid);
+      const mode = ctx.match![1] as 'eth' | 'usdg';
+      const dest = mode === 'eth' ? CHAINS[s.chainId].nativeSymbol : primaryStableSymbol(s.chainId);
+      await tokEdit(ctx, `⏳ Swap all → ${escHtml(dest)}…`, new InlineKeyboard());
+      const { scanEvmTokens } = await import('./walletTokens.js');
+      const tokens = await scanEvmTokens(s.chainId);
+      // Full current balance of each listed token; swapAfterClose swaps exactly these amounts.
+      const { swapAfterClose } = await import('../chain/swap.js');
+      const r = tokens.length
+        ? await swapAfterClose(s.chainId, mode, tokens.map((t) => ({ address: t.address, symbol: t.symbol, amount: t.raw })))
+        : { sold: [] as string[], txs: [] as string[], notes: [] as string[], lines: [] as string[] };
+      const html = [
+        `${r.sold.length ? '✅' : '⚠️'} <b>Swap all ${r.sold.length ? 'success' : 'failed'}</b> · → ${escHtml(dest)}`,
+        '────────────',
+        r.sold.length ? `Sold      <b>${escHtml(r.sold.map((x) => x.split(' → ')[0]).join(', '))}</b>` : null,
+        ...r.notes.map((n) => `⚠️ ${escHtml(n.slice(0, 160))}`),
+        !tokens.length ? 'Nothing to swap.' : null,
+        txStepsHtml(r.sold.map((x, i) => [x.split(' → ')[0]!, r.txs[i]])),
+      ]
+        .filter(Boolean)
+        .join('\n');
+      await tokEdit(ctx, html, new InlineKeyboard().text('🪙 Tokens', 'evm:tok').text('⬅️ Menu', 'evm:menu'));
+    } finally {
+      tokBusy.delete(uid);
+    }
+  });
+
   bot.callbackQuery('evm:bal', async (ctx) => {
     if (!(await requireAuth(ctx))) return;
     await ctx.answerCallbackQuery({ text: 'Loading…' });
@@ -5438,7 +5529,7 @@ async function replyEvmMenu(ctx: Context, edit = false): Promise<void> {
     .text('💰 Balance', 'evm:bal').text('📜 History', 'evm:hist').row()
     .text('👛 Wallet', 'evm:wal').text('⚙️ Settings', 'evm:set').row()
     .text('🔄 Swap', 'evm:swap').text('🌉 Bridge', 'evm:bridge').row()
-    .text('🌐 RPC', 'evm:rpc').row()
+    .text('🌐 RPC', 'evm:rpc').text('🪙 Tokens', 'evm:tok').row()
     .text('🔀 Switch ke ◎ Solana', 'hub:tog');
   if (edit && ctx.callbackQuery) {
     try {

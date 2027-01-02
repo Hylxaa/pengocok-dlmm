@@ -17,6 +17,7 @@ import { registerSettingsFlow } from "./bot/settings.js";
 import { registerHistoryFlow } from "./bot/history.js";
 import { registerWalletFlow } from "./bot/wallet-menu.js";
 import { registerRpcFlow } from "./bot/rpc-menu.js";
+import { registerTokensFlow } from "./bot/tokens-menu.js";
 import { registerFlipFlow, startAutoFlipLoop } from "./bot/flip-menu.js";
 import { startCloseWatch } from "./bot/close-watch.js";
 import { looksLikeRpcInput } from "./rpcs.js";
@@ -38,7 +39,7 @@ const MENU_BUTTONS = [
   [{ text: "🚀 Deploy", callback_data: "dep" }, { text: "📊 Positions", callback_data: "pos" }],
   [{ text: "💰 Balance", callback_data: "bal" }, { text: "📜 History", callback_data: "hist" }],
   [{ text: "👛 Wallet", callback_data: "wal" }, { text: "🌐 RPC", callback_data: "rpc" }],
-  [{ text: "⚙️ Settings", callback_data: "set" }],
+  [{ text: "⚙️ Settings", callback_data: "set" }, { text: "🪙 Tokens", callback_data: "tok" }],
 ];
 // Pulse LP: one bot for Solana + EVM. The Solana menu gets a way to the EVM engine.
 // Multi-user: the admin's worker (PULSE_ADMIN=1) also shows 👥 Access (handled by the gateway).
@@ -176,6 +177,7 @@ registerSettingsFlow({ commandHandlers, callbackHandlers });
 registerHistoryFlow({ commandHandlers, callbackHandlers });
 registerWalletFlow({ commandHandlers, callbackHandlers });
 registerRpcFlow({ commandHandlers, callbackHandlers });
+registerTokensFlow({ commandHandlers, callbackHandlers });
 registerFlipFlow({ commandHandlers, callbackHandlers });
 
 const WALLET_REQUIRED = "Wallet belum diimpor. Buka 👛 Wallet → ➕ Add Wallet dulu.";

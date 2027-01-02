@@ -70,14 +70,14 @@ const esc = (s) => String(s).replace(/[&<>]/g, (c) => ({ "&": "&amp;", "<": "&lt
 function accessView() {
   const users = access.users();
   const lines = ["👥 <b>Access</b>", "────────────", `Admin     <code>${ADMIN}</code>`];
-  if (!users.length) lines.push("Belum ada user.");
-  for (const u of users) lines.push(`• <code>${u.id}</code>${u.label ? ` · ${esc(u.label)}` : ""}${u.sharedRpc ? " · 🌐 RPC admin" : ""}`);
-  lines.push("", `<i>${users.length}/9 user · ✅ = pakai RPC lo, gak perlu input RPC</i>`);
+  if (!users.length) lines.push("No users yet.");
+  for (const u of users) lines.push(`• <code>${u.id}</code>${u.label ? ` · ${esc(u.label)}` : ""}${u.sharedRpc ? " · 🌐 Shared RPC" : ""}`);
+  lines.push("", `<i>${users.length}/9 users · ✅ = uses your RPC, no setup needed</i>`);
   const rows = [[{ text: "➕ Add ID", callback_data: "acc:add" }]];
   for (const u of users) {
     const name = u.label || u.id;
     rows.push([
-      { text: `${u.sharedRpc ? "✅" : "⬜"} RPC · ${name}`, callback_data: `acc:rpc:${u.id}` },
+      { text: `${u.sharedRpc ? "✅" : "⬜"} Shared RPC · ${name}`, callback_data: `acc:rpc:${u.id}` },
       { text: "🗑", callback_data: `acc:rm:${u.id}` },
     ]);
   }
@@ -108,8 +108,8 @@ async function adminUpdate(update) {
       pending.addUntil = Date.now() + 120_000;
       const r = await telegram.call("editMessageText", {
         chat_id: Number(ADMIN), message_id: mid, parse_mode: "HTML",
-        text: "➕ <b>Add ID</b>\nKirim Telegram user ID (angka), label opsional.\n<code>123456789 jhon</code>",
-        reply_markup: { inline_keyboard: [[{ text: "⬅️ Kembali", callback_data: "acc:back" }]] },
+        text: "➕ <b>Add ID</b>\nSend a Telegram user ID, label optional.\n<code>123456789 jhon</code>",
+        reply_markup: { inline_keyboard: [[{ text: "⬅️ Back", callback_data: "acc:back" }]] },
       });
       pending.msgId = r?.result?.message_id || mid;
       return true;
@@ -125,8 +125,8 @@ async function adminUpdate(update) {
     if (m) {
       await telegram.call("editMessageText", {
         chat_id: Number(ADMIN), message_id: mid, parse_mode: "HTML",
-        text: `🗑 <b>Remove</b> <code>${m[1]}</code>?\nAkses langsung putus, bot user ini berhenti. Data tetap disimpan.`,
-        reply_markup: { inline_keyboard: [[{ text: "✅ Remove", callback_data: `acc:rmok:${m[1]}` }, { text: "⬅️ Kembali", callback_data: "acc:back" }]] },
+        text: `🗑 <b>Remove</b> <code>${m[1]}</code>?\nAccess ends now and this user's bot stops. Data is kept.`,
+        reply_markup: { inline_keyboard: [[{ text: "✅ Remove", callback_data: `acc:rmok:${m[1]}` }, { text: "⬅️ Back", callback_data: "acc:back" }]] },
       });
       return true;
     }
@@ -148,7 +148,7 @@ async function adminUpdate(update) {
       if (isTelegramId(id) && id !== ADMIN) ensureKey(id);
       const added = access.add(id, rest.join(" "));
       if (added) log(`added ${id}`);
-      await say(added ? `✅ <b>Access granted</b> · <code>${id}</code>\nUser tinggal buka bot ini di DM.` : `ℹ️ <code>${esc(id)}</code> sudah ada.`);
+      await say(added ? `✅ <b>Access granted</b> · <code>${id}</code>\nThey can open the bot in DM now.` : `ℹ️ <code>${esc(id)}</code> already has access.`);
     } catch (e) {
       await say(`❌ ${esc(e.message)}`);
     }

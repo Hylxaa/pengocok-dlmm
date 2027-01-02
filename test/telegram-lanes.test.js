@@ -33,7 +33,7 @@ test("a slow action starts in order and a second tap on it waits for the first",
 });
 
 test("slow action list and failing handlers", async () => {
-  for (const d of ["dep:go", "pos:xg:A", "pos:xsg:A", "pos:cg:A", "pos:cs:A", "pos:rpg:A", "flip:g:t:ba:A"]) assert.ok(tg.isSlowAction(d), d);
+  for (const d of ["dep:go", "pos:xg:A", "pos:xsg:A", "pos:cg:A", "pos:cs:A", "pos:rpg:A", "flip:g:t:ba:A", "tok:go:sol"]) assert.ok(tg.isSlowAction(d), d);
   for (const d of ["pos", "pos:v:A", "pos:x:A", "dep:ok", "flip:m:A", "rpc:add"]) assert.ok(!tg.isSlowAction(d), d);
   await tg.dispatch(tap("pos", 9), async () => { throw new Error("boom"); });
   let ran = false;

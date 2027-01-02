@@ -81,7 +81,7 @@ test("unknown / wrong keys and removed users get 404, nothing reaches Telegram",
 test("access store: admin fixed, numeric ids only, max 9 users, remove keeps nothing in the list", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "acc-"));
   const acc = createAccessStore(dir, "5550001111");
-  assert.throws(() => acc.add("abc"), /angka/);
+  assert.throws(() => acc.add("abc"), /numeric/);
   assert.throws(() => acc.add("5550001111"), /admin/);
   assert.equal(acc.add("123456789", "jhon<script>"), true);
   assert.equal(acc.users()[0].label, "jhonscript");
@@ -89,7 +89,7 @@ test("access store: admin fixed, numeric ids only, max 9 users, remove keeps not
   assert.equal(acc.allowed("123456789"), true);
   assert.equal(acc.allowed("999999999"), false);
   for (let i = 0; i < 8; i++) acc.add(String(200000000 + i));
-  assert.throws(() => acc.add("300000000"), /Maksimal/);
+  assert.throws(() => acc.add("300000000"), /Max 10 users/);
   assert.equal(acc.remove("123456789"), true);
   assert.equal(acc.allowed("123456789"), false);
   assert.equal((fs.statSync(path.join(dir, "access.json")).mode & 0o777).toString(8), "600");

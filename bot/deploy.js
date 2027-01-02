@@ -254,7 +254,7 @@ function balanceLines(d, pro) {
   if (!b || !Number.isFinite(b.sol)) return ["────────────────────────", "👛 Balance · <i>gagal dibaca</i>"];
   const need = deployNeed(d, pro);
   const lines = ["────────────────────────", `👛 Balance · <b>${fmtNum(b.sol, 4)} SOL</b>`];
-  if (b.sol < need) lines.push(`⚠️ Kurang <b>${fmtNum(need - b.sol, 4)} SOL</b> buat amount ini (butuh ${fmtNum(need, 4)} termasuk gas${pro ? " + sewa posisi" : ""})`);
+  if (b.sol < need) lines.push(`⚠️ Short <b>${fmtNum(need - b.sol, 4)} SOL</b> · need ${fmtNum(need, 4)} incl. gas${pro ? " + position rent" : ""}`);
   return lines;
 }
 
@@ -315,13 +315,13 @@ async function onPreset(msg, arg) {
     return replaceScreen(panelMsg(), v.text, v.rows, { html: true });
   };
   if (arg === "a") {
-    return askCustomThen(`✏️ Ketik amount baru, dipisah spasi (maks ${MAX_PRESETS}):\n0.5 1 2`, (t) => {
+    return askCustomThen(`✏️ Send new amounts, space separated (max ${MAX_PRESETS})\ne.g. 0.5 1 2`, (t) => {
       const v = parseAmountPresets(t);
       return v ? () => { const st = loadSettings(); st.amountPresets = v; saveSettings(st); } : null;
     }, back);
   }
   if (arg === "r") {
-    return askCustomThen(`✏️ Ketik range baru (persen di bawah harga), dipisah spasi (maks ${MAX_PRESETS}):\n-30% -50% -70%\nMau tambah di atas harga: -30%+5`, (t) => {
+    return askCustomThen(`✏️ Send new ranges (% below price), space separated (max ${MAX_PRESETS})\ne.g. -30% -50% -70%\nAdd upside: -30%+5`, (t) => {
       const v = parseRangePresets(t);
       return v ? () => { const st = loadSettings(); st.rangePresets = v; saveSettings(st); } : null;
     }, back);

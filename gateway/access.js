@@ -4,7 +4,7 @@ import path from "node:path";
 import { isTelegramId } from "./policy.js";
 
 export function createAccessStore(dir, adminId) {
-  if (!isTelegramId(adminId)) throw new Error("TELEGRAM_CHAT_ID (admin) harus Telegram user ID angka");
+  if (!isTelegramId(adminId)) throw new Error("TELEGRAM_CHAT_ID (admin) must be a numeric Telegram user ID");
   const file = path.join(dir, "access.json");
   const admin = String(adminId);
 
@@ -33,11 +33,11 @@ export function createAccessStore(dir, adminId) {
     allIds: () => [admin, ...read().users.map((u) => u.id)],
     add(id, label = "") {
       const sid = String(id).trim();
-      if (!isTelegramId(sid)) throw new Error("ID harus angka Telegram user ID");
-      if (sid === admin) throw new Error("Itu ID admin");
+      if (!isTelegramId(sid)) throw new Error("ID must be a numeric Telegram user ID");
+      if (sid === admin) throw new Error("That is the admin ID");
       const data = read();
       if (data.users.some((u) => u.id === sid)) return false;
-      if (data.users.length >= 9) throw new Error("Maksimal 10 user (admin + 9)");
+      if (data.users.length >= 9) throw new Error("Max 10 users (admin + 9)");
       data.users.push({ id: sid, label: String(label).replace(/[^\p{L}\p{N} _.-]/gu, "").slice(0, 24), addedAt: new Date().toISOString() });
       write(data);
       return true;
