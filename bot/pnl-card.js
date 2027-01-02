@@ -23,6 +23,8 @@ function ensureFonts() {
 const FONT = "PulseSans, Oxanium, 'DejaVu Sans', sans-serif";
 
 const W = 1200, H = 675;
+// Rendered at 2x (2400x1350): same layout and aspect, sharper text and lines (HD).
+export const SCALE = 2;
 const GREEN = "#4FE3B0";
 const RED = "#FF7A7A";
 const MUTED = "rgba(255,255,255,0.62)";
@@ -133,7 +135,7 @@ function glassPanel(ctx, x, y, w, h, r, bg) {
   roundRect(ctx, x, y, w, h, r);
   ctx.clip();
   if (bg) {
-    ctx.filter = "blur(6px)";
+    ctx.filter = `blur(${6 * SCALE}px)`;
     bg();
     ctx.filter = "none";
   }
@@ -168,7 +170,7 @@ function drawChart(ctx, x, y, w, h, { win, bg, candles, entryTime, exitTime, ent
 
   ctx.save();
   ctx.shadowColor = "rgba(0,0,0,0.7)";
-  ctx.shadowBlur = 6;
+  ctx.shadowBlur = 6 * SCALE;
   ctx.fillStyle = "#FFFFFF";
   ctx.font = `700 17px ${FONT}`;
   ctx.fillText("PRICE (SOL)", x + 24, y + 38);
@@ -226,7 +228,7 @@ function drawChart(ctx, x, y, w, h, { win, bg, candles, entryTime, exitTime, ent
   ctx.fillStyle = area;
   ctx.fill();
   ctx.shadowColor = "rgba(0,0,0,0.55)";
-  ctx.shadowBlur = 4;
+  ctx.shadowBlur = 4 * SCALE;
   ctx.strokeStyle = lineColor;
   ctx.lineWidth = 2.5;
   ctx.lineJoin = "round";
@@ -279,7 +281,7 @@ function drawChart(ctx, x, y, w, h, { win, bg, candles, entryTime, exitTime, ent
   // thin shadow keeps HIGH / LOW readable over a light background behind the glass
   ctx.save();
   ctx.shadowColor = "rgba(0,0,0,0.7)";
-  ctx.shadowBlur = 6;
+  ctx.shadowBlur = 6 * SCALE;
   // HIGH/LOW = position range edges when known (like the reference card), else price extremes.
   const hiV = hasRange ? rangeHigh : Math.max(...list.map((c) => c.c));
   const loV = hasRange ? rangeLow : Math.min(...list.map((c) => c.c));
@@ -313,8 +315,10 @@ export async function renderPnlCard(o) {
     img = await loadImage(path.join(ROOT, win ? "win.png" : "lose.png"));
   }
 
-  const canvas = createCanvas(W, H);
+  const canvas = createCanvas(W * SCALE, H * SCALE);
   const ctx = canvas.getContext("2d");
+  ctx.scale(SCALE, SCALE);
+  ctx.imageSmoothingQuality = "high";
   drawCover(ctx, img);
   // left-to-right dark gradient for readability, like the reference
   const g = ctx.createLinearGradient(0, 0, W, 0);

@@ -30,6 +30,8 @@ const FONT = "PulseSans, Oxanium, 'DejaVu Sans', sans-serif";
 
 const W = 1200;
 const H = 675;
+// Rendered at 2x (2400x1350): same layout and aspect, sharper text and lines (HD).
+export const SCALE = 2;
 const GREEN = '#4FE3B0';
 const RED = '#FF7A7A';
 const MUTED = 'rgba(255,255,255,0.62)';
@@ -146,7 +148,7 @@ function glassPanel(ctx: SKRSContext2D, x: number, y: number, w: number, h: numb
   roundRect(ctx, x, y, w, h, r);
   ctx.clip();
   if (bg) {
-    ctx.filter = "blur(6px)";
+    ctx.filter = `blur(${6 * SCALE}px)`;
     bg();
     ctx.filter = "none";
   }
@@ -181,7 +183,7 @@ function drawChart(ctx: SKRSContext2D, x: number, y: number, w: number, h: numbe
 
   ctx.save();
   ctx.shadowColor = "rgba(0,0,0,0.7)";
-  ctx.shadowBlur = 6;
+  ctx.shadowBlur = 6 * SCALE;
   ctx.fillStyle = '#FFFFFF';
   ctx.font = `700 17px ${FONT}`;
   ctx.fillText(`PRICE (${o.quoteSymbol.toUpperCase()})`, x + 24, y + 38);
@@ -254,7 +256,7 @@ function drawChart(ctx: SKRSContext2D, x: number, y: number, w: number, h: numbe
   ctx.fillStyle = area;
   ctx.fill();
   ctx.shadowColor = "rgba(0,0,0,0.55)";
-  ctx.shadowBlur = 4;
+  ctx.shadowBlur = 4 * SCALE;
   ctx.strokeStyle = lineColor;
   ctx.lineWidth = 2.5;
   ctx.lineJoin = 'round';
@@ -317,7 +319,7 @@ function drawChart(ctx: SKRSContext2D, x: number, y: number, w: number, h: numbe
   // thin shadow keeps HIGH / LOW readable over a light background behind the glass
   ctx.save();
   ctx.shadowColor = "rgba(0,0,0,0.7)";
-  ctx.shadowBlur = 6;
+  ctx.shadowBlur = 6 * SCALE;
   const hiV = hasRange ? rangeHigh! : Math.max(...list.map((c) => c.c));
   const loV = hasRange ? rangeLow! : Math.min(...list.map((c) => c.c));
   ctx.fillText(`HIGH ${fmtPrice(hiV)}`, cx, y + h - 20);
@@ -336,8 +338,10 @@ export async function renderEvmPnlCard(o: EvmCardInput): Promise<Buffer> {
     img = await loadImage(path.join(ASSETS, win ? 'win.png' : 'lose.png'));
   }
 
-  const canvas = createCanvas(W, H);
+  const canvas = createCanvas(W * SCALE, H * SCALE);
   const ctx = canvas.getContext('2d');
+  ctx.scale(SCALE, SCALE);
+  ctx.imageSmoothingQuality = 'high';
   const scale = Math.max(W / img.width, H / img.height);
   const cover = () => ctx.drawImage(img, (W - img.width * scale) / 2, (H - img.height * scale) / 2, img.width * scale, img.height * scale);
   cover();
