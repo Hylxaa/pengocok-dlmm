@@ -111,6 +111,8 @@ export type UserSession = {
   /** panel message (edited in place after a typed value) + the open prompt */
   cv4PanelId?: number;
   cv4PromptId?: number;
+  /** open typed-value prompt of the deploy panel (custom range), deleted with the reply */
+  mintPromptId?: number;
   /** true when user tapped Asset… (keep choice); false for Dep Auto re-pick */
   depositUserPicked?: boolean;
   /** Note from auto deposit-resolution (e.g. "picked WETH — no funded stable leg"),

@@ -230,7 +230,17 @@ async function showMintChooserStep(
   const above = isDepositToken0(s.selectedPool, s.depositToken);
   const side = s.lpSide ?? 'quote';
   const hasToken = BigInt(s.tokenBalRaw ?? '0') > 0n;
-  // Order (bos): Strategy on top, then Amount, then Range; Side (only when the wallet holds the token) last.
+  // Order (bos): Side (only when the wallet holds the token), Strategy, Amount, Range.
+  if (hasToken) {
+    const q = s.quoteDepositSymbol ?? 'Deposit';
+    const t = s.tokenSym ?? 'Token';
+    kb.text('🧭 Side', 'noop').row();
+    kb
+      .text(mark(side === 'quote', q), 'mintside:quote')
+      .text(mark(side === 'token', t), 'mintside:token')
+      .text(mark(side === 'double', 'Double'), 'mintside:double')
+      .row();
+  }
   if (side !== 'double') {
     kb.text('🎯 Strategy', 'noop').row();
     kb
@@ -271,6 +281,8 @@ async function showMintChooserStep(
     // ±% around the price (same distance up and down), or the full range.
     for (const w of widthPresets) kb.text(mark(s.dsRange === w, `±${w}%`), `mintds:${w}`);
     kb.text(mark(s.dsRange === 100, 'Full range'), 'mintds:100').row();
+    const dsCustom = s.dsRange != null && s.dsRange !== 100 && !widthPresets.includes(s.dsRange);
+    kb.text(dsCustom ? `✓ ✏️ ±${s.dsRange}%` : '✏️ Custom range', 'mintwidth:custom').row();
   } else {
     // 4 editable presets, then Max (to the price floor) and ∞ (to the price ceiling).
     for (const w of widthPresets) {
@@ -279,16 +291,8 @@ async function showMintChooserStep(
     kb.text(mark(!above && s.widthPercent === 100, 'Max -100%'), 'mintwidth:max');
     kb.text(mark(above && s.widthPercent === 100, '∞'), 'mintwidth:inf');
     kb.row();
-  }
-  if (hasToken) {
-    const q = s.quoteDepositSymbol ?? 'Deposit';
-    const t = s.tokenSym ?? 'Token';
-    kb.text('🧭 Side', 'noop').row();
-    kb
-      .text(mark(side === 'quote', q), 'mintside:quote')
-      .text(mark(side === 'token', t), 'mintside:token')
-      .text(mark(side === 'double', 'Double'), 'mintside:double')
-      .row();
+    const custom = s.widthPercent !== 100 && s.rangePick != null && !widthPresets.includes(s.rangePick);
+    kb.text(custom ? `✓ ✏️ ${above ? '+' : '-'}${s.rangePick}%` : '✏️ Custom range', 'mintwidth:custom').row();
   }
   kb.text('⚙️ Preset amount & range', 'mint:presets').row();
   kb.text('⬅️ Pools', 'mint:backpools').text('📋 Preview →', 'mint:preview');
@@ -3044,6 +3048,14 @@ export function createBot(): Bot {
       await ctx.answerCallbackQuery({ text: 'Session expired — paste CA again' });
       return;
     }
+    if (s.mintPromptId && ctx.callbackQuery?.message?.message_id === s.mintPromptId) {
+      // ⬅️ Back on a typed-value prompt: drop the prompt, the panel above stays as it is.
+      s.mintPromptId = undefined;
+      s.step = 'pick_mint_chooser';
+      await ctx.answerCallbackQuery();
+      await ctx.deleteMessage().catch(() => undefined);
+      return;
+    }
     await ctx.answerCallbackQuery();
     await showMintChooserStep(ctx, s);
   });
@@ -3057,10 +3069,17 @@ export function createBot(): Bot {
     }
     s.step = 'await_mint_width';
     await ctx.answerCallbackQuery();
-    await ctx.reply(
-      `✏️ Send a custom range in % (1–100, 100 = Max/∞)\ne.g. \`42\``,
-      { parse_mode: 'Markdown', reply_markup: new InlineKeyboard().text('⬅️ Kembali', 'mint:panel') },
-    );
+    const side = s.lpSide ?? 'quote';
+    const above = isDepositToken0(s.selectedPool, s.depositToken);
+    const hint =
+      side === 'double'
+        ? '✏️ Send the range in % around the price (1–100, 100 = Full range)\ne.g. 40 → ±40%'
+        : above
+          ? '✏️ Send the range in % above the price (100 or more = ∞)\ne.g. 150 → +150%'
+          : '✏️ Send the range in % below the price (1–99, 100 = Max -100%)\ne.g. 42 → -42%';
+    if (s.mintPromptId && ctx.chat) await ctx.api.deleteMessage(ctx.chat.id, s.mintPromptId).catch(() => undefined);
+    const m = await ctx.reply(hint, { reply_markup: new InlineKeyboard().text('⬅️ Back', 'mint:panel') });
+    s.mintPromptId = m.message_id;
   });
 
   bot.callbackQuery(/^mintsize:(\d+(?:\.\d+)?)$/, async (ctx) => {
@@ -5326,15 +5345,28 @@ export function createBot(): Bot {
     // Custom range width from the /add mint wizard — resumes into the size step,
     // never /settings (that would strand the user's in-progress pool/mode choice).
     if (s.step === 'await_mint_width') {
-      const n = Number(text.replace(/%/g, '').replace(',', '.').trim());
-      const w = parseWidthPercent(n, NaN);
-      if (!Number.isFinite(w)) {
-        await ctx.reply('Enter a width between 1 and 99 (e.g. 15 or 12.5).');
+      const n = Number(text.replace(/[%±+\s]/g, '').replace(/^-/, '').replace(',', '.'));
+      const side = s.lpSide ?? 'quote';
+      const above = isDepositToken0(s.selectedPool, s.depositToken);
+      const max = side === 'double' ? 100 : above ? 100_000 : 100;
+      try { await ctx.deleteMessage(); } catch { /* ignore */ }
+      if (!(n > 0 && n <= max)) {
+        const m = await ctx.reply(side === 'double' || !above ? '⚠️ Send 1–100, e.g. 42' : '⚠️ Send a positive %, e.g. 150');
+        setTimeout(() => ctx.api.deleteMessage(m.chat.id, m.message_id).catch(() => undefined), 6000);
         return;
       }
-      s.widthPercent = w;
-      setUserPrefs(ctx.from!.id, { widthPercent: w });
-      await ctx.reply(`Range width set to **${w}%**.`, { parse_mode: 'Markdown' });
+      const v = Math.round(n * 10) / 10;
+      if (side === 'double') s.dsRange = v;
+      else if (v >= 100) {
+        s.widthPercent = 100;
+        s.rangePick = undefined;
+      } else {
+        s.rangePick = v;
+        s.widthPercent = widthForPick(v, above);
+      }
+      if (side !== 'double') setUserPrefs(ctx.from!.id, { widthPercent: s.widthPercent });
+      if (s.mintPromptId && ctx.chat) await ctx.api.deleteMessage(ctx.chat.id, s.mintPromptId).catch(() => undefined);
+      s.mintPromptId = undefined;
       if (s.depositToken && s.chainId) {
         await showMintChooserStep(ctx, s, replyWizardStep);
       } else {
